@@ -1,0 +1,4 @@
+{"parentUuid":null,"isSidechain":false,"userType":"external","cwd":"/Users/dev/acme/.claude/worktrees/kappa","sessionId":"cli-k1","version":"2.1.0","gitBranch":"kappa","type":"user","message":{"role":"user","content":"go"},"uuid":"k-1","timestamp":"2026-12-01T09:59:58.500Z"}
+{"type":"custom-title","customTitle":"Kappa draft","sessionId":"cli-k1"}
+{"type":"custom-title","customTitle":"Kappa title","sessionId":"cli-k1"}
+{"parentUuid":"k-1","isSidechain":false,"userType":"external","cwd":"/Users/dev/acme/.claude/worktrees/kappa","sessionId":"cli-k1","type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done"}]},"uuid":"k-2","timestamp":"2026-12-01T10:00:00.000Z"}

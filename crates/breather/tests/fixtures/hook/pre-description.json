@@ -1,0 +1,16 @@
+{
+  "session_id": "2b4bf5ce-6cc7-463d-a154-0b0f1c9a24ac",
+  "transcript_path": "/tmp/breather-fixture/transcript.jsonl",
+  "cwd": "/tmp/breather-fixture",
+  "scratchpad_dir": "/tmp/breather-fixture/scratchpad",
+  "prompt_id": "f0007141-86da-4919-9ca1-d3ef14568e4e",
+  "permission_mode": "default",
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "pnpm gate",
+    "description": "Run the full gate",
+    "timeout": 120000
+  },
+  "tool_use_id": "toolu_01Desc"
+}

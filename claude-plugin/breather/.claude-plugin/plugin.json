@@ -1,0 +1,6 @@
+{
+  "name": "breather",
+  "version": "0.1.0",
+  "author": { "name": "Sanjar Barakayev" },
+  "description": "Queues heavy commands through breatherd and explains the Mac's state"
+}

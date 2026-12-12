@@ -1,0 +1,139 @@
+[[rule]]
+kind = "gate"
+default_cost_mb = 3072
+tokens = [
+  "pnpm",
+  "gate"
+]
+
+[[rule]]
+kind = "release"
+default_cost_mb = 3072
+tokens = [
+  "pnpm",
+  "release"
+]
+
+[[rule]]
+kind = "build"
+default_cost_mb = 3072
+tokens = [
+  "next",
+  "build"
+]
+
+[[rule]]
+kind = "build"
+tokens = [
+  "pnpm",
+  "build"
+]
+
+[[rule]]
+kind = "build"
+tokens = [
+  "vite",
+  "build"
+]
+
+[[rule]]
+kind = "test"
+default_cost_mb = 2048
+tokens = [ "vitest" ]
+exclude = [
+  "--watch",
+  "-w",
+  "watch",
+  "dev",
+  "--ui"
+]
+once = [
+  "run",
+  "--run"
+]
+
+[[rule]]
+kind = "e2e"
+default_cost_mb = 2048
+tokens = [
+  "playwright",
+  "test"
+]
+
+[[rule]]
+kind = "typecheck"
+default_cost_mb = 1536
+tokens = [ "tsc" ]
+exclude = [
+  "--watch",
+  "-w"
+]
+
+[[rule]]
+kind = "typecheck"
+tokens = [ "vue-tsc" ]
+exclude = [
+  "--watch",
+  "-w"
+]
+
+[[rule]]
+kind = "docker-build"
+default_cost_mb = 2048
+tokens = [
+  "docker",
+  "build"
+]
+
+[[rule]]
+kind = "docker-build"
+tokens = [
+  "docker",
+  "buildx",
+  "build"
+]
+
+[[rule]]
+kind = "cargo-build"
+default_cost_mb = 2048
+tokens = [
+  "cargo",
+  "build"
+]
+
+[[rule]]
+kind = "cargo-build"
+tokens = [
+  "cargo",
+  "test"
+]
+
+[[rule]]
+kind = "xcodebuild"
+default_cost_mb = 3072
+tokens = [ "xcodebuild" ]
+
+[[rule]]
+kind = "storage"
+default_cost_mb = 300
+tokens = [
+  "breather",
+  "storage",
+  "scan"
+]
+
+[[rule]]
+kind = "storage"
+tokens = [
+  "breather",
+  "storage",
+  "clean"
+]
+
+[[rule]]
+kind = "storage"
+tokens = [
+  "breather",
+  "storage",
+  "act"
+]

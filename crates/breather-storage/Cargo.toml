@@ -1,0 +1,21 @@
+[package]
+name = "breather-storage"
+
+version.workspace = true
+
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+publish.workspace = true
+
+[dependencies]
+breather-proto = { path = "../breather-proto" }
+libc = "0.2"
+serde = { version = "1", features = [ "derive" ] }
+serde_json = "1"
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,11 @@
+{
+  "name": "breather-local",
+  "owner": { "name": "Sanjar Barakayev" },
+  "plugins": [
+    {
+      "name": "breather",
+      "source": "./breather",
+      "description": "Queues heavy commands through breatherd and explains the Mac's state"
+    }
+  ]
+}

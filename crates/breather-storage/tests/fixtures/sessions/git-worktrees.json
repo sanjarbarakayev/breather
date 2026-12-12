@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 2,
+  "worktrees": {
+    "delta": {
+      "name": "delta",
+      "path": "/Users/dev/acme/.claude/worktrees/delta",
+      "baseRepo": "/Users/dev/acme",
+      "branch": "claude/delta",
+      "sourceBranch": "main",
+      "createdAt": 1794000000000,
+      "leasedBy": "local_d1"
+    },
+    "epsilon": {
+      "name": "epsilon",
+      "path": "/Users/dev/acme/.claude/worktrees/epsilon",
+      "baseRepo": "/Users/dev/acme",
+      "branch": "claude/epsilon",
+      "sourceBranch": "main",
+      "createdAt": 1794000000000,
+      "leasedBy": null,
+      "pooledAt": 1796000000000,
+      "leaseCleared": true
+    }
+  },
+  "untrackedDirGc": {},
+  "originUrls": {},
+  "originPins": {},
+  "pendingTombstones": []
+}

@@ -1,0 +1,64 @@
+[package]
+name = "breather-app"
+
+version.workspace = true
+
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+publish.workspace = true
+
+[lib]
+name = "breather_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "breather-app"
+path = "src/main.rs"
+
+[features]
+test-support = ["dep:tempfile"]
+# Debug-only screenshots of real windows (`examples/shots.rs`, `shots.sh`).
+driver = ["gpui-kit/driver", "test-support"]
+
+[[example]]
+name = "shots"
+required-features = ["driver"]
+
+[dependencies]
+gpui-kit = { git = "https://github.com/longbridge/gpui-component", rev = "a0b3f49ebe838fa9c02e2cddcbc77e690b1c2ff4" }
+breather = { path = "../breather" }
+breather-proto = { path = "../breather-proto" }
+block2 = "0.6"
+futures = { version = "0.3", default-features = false, features = ["std"] }
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = [
+  "NSStatusBar",
+  "NSStatusItem",
+  "NSStatusBarButton",
+  "NSMenu",
+  "NSMenuItem",
+  "NSButton",
+  "NSControl",
+  "NSView",
+  "NSResponder",
+  "NSApplication",
+  "NSWindow",
+  "NSImage",
+  "NSColor",
+  "NSCell",
+  "NSText",
+  "NSMenuItem"
+] }
+objc2-foundation = "0.3"
+raw-window-handle = "0.6"
+objc2-user-notifications = "0.3"
+serde_json = "1"
+tempfile = { version = "3", optional = true }
+
+[dev-dependencies]
+gpui-kit = { git = "https://github.com/longbridge/gpui-component", rev = "a0b3f49ebe838fa9c02e2cddcbc77e690b1c2ff4", features = [ "test-support" ] }
+tempfile = "3"

@@ -1,0 +1,165 @@
+<img src="docs/brand/icon.svg" width="96" alt="">
+
+# Breather
+
+Give your Mac a breather while Claude Code works.
+
+Run three or four Claude Code sessions at once and sooner or later they all start a build, a full
+test suite and a typecheck in the same minute. Memory runs out, swap takes over, and the whole Mac
+freezes until something finishes. Breather stops that from happening, and keeps the disk from filling up
+with worktrees that agents leave behind.
+
+![Breather showing running and queued jobs](docs/screenshots/machine.png)
+
+## What it does
+
+- **Queues heavy commands.** When a Claude session runs a build, a full test suite or `tsc` through the
+  Bash tool, Breather holds it until there is memory for it. Light commands (git, ls, reads, quick
+  scripts) never wait.
+- **Watches memory in three zones.** Green: heavy work starts at once. Yellow: the reserve doubles and
+  heavy work waits more often. Red: new heavy work waits, and heavy work that started outside the queue
+  can be paused until memory recovers (off by default).
+- **Learns what each job costs.** Breather records the peak memory and duration of each kind of job per
+  project, so a build that needs 5 GB waits for 5 GB, and a typecheck that needs 1 GB does not.
+- **Cleans the disk safely.** It finds agent worktrees whose work is already merged, archives what they
+  hold and removes them, and clears caches that rebuild themselves. Anything it cannot prove is safe is
+  listed for you to decide.
+- **Shows it all in a menu bar app.** Live memory and CPU, what runs, what waits and why, with Stop,
+  Allow and Resume for each job.
+
+Breather never rewrites a command, never moves it to the background and never kills work on its own.
+A queued command simply starts later, in the same shell, through Claude's normal permission flow.
+
+## Requirements
+
+- macOS 13 or later. Built and tested on Apple silicon; on Intel the CPU chart shows no
+  performance/efficiency split.
+- Claude Code
+- Xcode Command Line Tools (`xcode-select --install`) and Rust. `rust-toolchain.toml` pins the version,
+  so rustup picks it up on its own.
+
+The memory reserves below are absolute, not a share of RAM. They suit a 16 GB Mac. On 8 GB, heavy jobs
+mostly run one at a time.
+
+## Install
+
+```sh
+git clone https://github.com/sanjarbarakayev/breather.git
+cd breather
+bash install.sh
+```
+
+The script builds a release, installs `breatherd` as a launch agent, links the `breather` command into
+`~/.local/bin`, and installs `Breather.app` into `~/Applications` with its own login item. The first build
+takes about ten minutes and needs a few GB of free disk. If `~/.local/bin` is not on your PATH, the script
+tells you the line to add.
+
+Then add the Claude Code plugin. The script prints these two commands and never runs them for you:
+
+```sh
+claude plugin marketplace add ~/.breather/claude-plugin
+claude plugin install breather@breather-local
+```
+
+Restart your Claude sessions. Each new session starts with a short note on the Mac's state.
+
+### Uninstall
+
+```sh
+bash install.sh --uninstall
+claude plugin uninstall breather@breather-local
+claude plugin marketplace remove breather-local
+```
+
+Uninstalling stops both agents and removes the app, the launch agents and the `breather` link. Everything
+under `~/.breather` stays: the binaries, the job history and the cleanup archive. Delete that folder to
+remove them too.
+
+## How the queue decides
+
+A Bash call counts as heavy when it runs a known heavy tool directly or through a wrapper: a package
+script (`pnpm check`, `npm run build`), `bash script.sh`, or `./script` with a shell shebang. Breather reads
+those scripts, read-only, to see what they run.
+
+A heavy call starts when the memory it is expected to use, plus a reserve, fits in what is free. The
+reserve is 3 GB in green and 6 GB in yellow. While a call waits, the Claude session simply has not started
+it yet. The wait is capped: 8 minutes for subagents and `claude -p` runs, 20 minutes for the main agent.
+After the cap the command starts anyway.
+
+Heavy commands that do not go through the Bash tool, such as those an MCP server, a hook or the status
+line runs, cannot be queued. Breather notices them, flags them, and tells the session to use the Bash tool
+next time.
+
+## How the cleanup decides
+
+![The Disk page, with worktrees that need a decision](docs/screenshots/disk.png)
+
+`breather storage scan` judges every worktree it finds and changes nothing. It looks at git repos up to
+three levels under `~/dev`, `~/code`, `~/Projects`, `~/src`, `~/Developer` and `~/work`, plus Codex's and
+GitButler's worktree folders. To scan other places, list them in `~/.breather/config.toml`:
+
+```toml
+[storage]
+roots = ["~/dev", "~/clients"]
+```
+
+If that file cannot be read, Breather scans none of these folders until you fix it, so a typo can only
+make it find less.
+
+Each worktree gets one of four verdicts:
+
+- **Delete**: an agent worktree (Claude Code or Codex) whose commits are all merged into the main branch,
+  with no uncommitted or untracked files and nothing running in it.
+- **Decide**: unmerged commits, local files that cannot be rebuilt, or anything Breather could not read.
+  Never deleted automatically. When free disk runs low, its `node_modules` and build output may be cleared,
+  and your files and commits stay.
+- **Lighten**: only `node_modules` and build output go; the worktree stays.
+- **Keep**: worktrees you made yourself, main checkouts, locked worktrees, and anything a live session
+  still uses.
+
+Before anything is deleted, Breather checks every condition again on the spot and writes an archive under
+`~/.breather/storage/archive`. For a worktree you delete yourself from the app, the archive holds a git
+bundle of commits that exist nowhere else, staged changes as patches, and local files. An automatic delete
+only ever removes a merged, clean worktree, so its archive is a short summary. If the archive cannot be
+written, nothing is deleted. Breather never runs `git worktree prune`.
+
+Automatic cleanup is off until you turn it on. When on, it runs daily at 13:00 and whenever free disk
+drops below 30 GB. Merged worktrees go on every run. Caches (`pnpm store prune`, the npm cache, Docker
+build cache and dangling images, Xcode DerivedData) are cleared only while free disk is under 40 GB.
+
+```sh
+breather storage                  # the last report
+breather storage clean --dry-run  # what would go; changes nothing
+breather storage clean            # clean now
+breather storage auto on          # turn automatic cleanup on (off turns it back off)
+```
+
+## Commands
+
+```sh
+breather status           # zone, memory, CPU, disk, running and waiting jobs
+breather jobs             # the queue, jobs outside it and the last 20 runs
+breather costs            # what each kind of job costs, per project
+breather run -- <cmd>     # run any command through the queue
+breather allow <id>       # start a waiting job now
+breather stop <id>        # cancel a job, or pid:<n> for an outside process
+breather resume --all     # resume everything paused
+breather freeze on|off    # pause outside heavy work in red, or only flag it
+```
+
+## Privacy
+
+Breather runs entirely on your Mac. It sends nothing anywhere, has no telemetry and needs no account.
+It reads process lists, memory statistics, git state, Claude Code's local session files and Claude
+Desktop's worktree records. For cleanup it runs your local `git`, `pnpm`, `npm` and `docker`. It keeps its
+history in a SQLite file under `~/.breather`.
+
+## Development
+
+```sh
+bash check.sh   # fmt, clippy and the tests
+```
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).

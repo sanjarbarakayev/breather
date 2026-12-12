@@ -1,0 +1,26 @@
+[package]
+name = "breatherd"
+
+version.workspace = true
+
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+breather-proto = { path = "../breather-proto" }
+breather-rules = { path = "../breather-rules" }
+serde = { version = "1", features = [ "derive" ] }
+toml = "0.8"
+rusqlite = { version = "0.32", features = [ "bundled" ] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"

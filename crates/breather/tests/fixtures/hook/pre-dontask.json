@@ -1,0 +1,10 @@
+{
+  "session_id": "0e9f0f5f-a4f9-4d4c-bcf7-d3d74c297732",
+  "transcript_path": "/tmp/breather-fixture/transcript.jsonl",
+  "cwd": "/tmp/breather-fixture",
+  "permission_mode": "dontAsk",
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Bash",
+  "tool_input": { "command": "pnpm gate" },
+  "tool_use_id": "toolu_01Dont"
+}

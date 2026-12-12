@@ -1,0 +1,292 @@
+extern crate gpui_kit as gpui;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use breather_proto::storage::{Action, RunKind, Verdict};
+use breather_proto::{Request, Response, StorageVerb};
+use gpui_kit::{
+    AppContext, TestAppContext, Window, WindowHandle,
+    base::{Root, test_support},
+    px, size,
+    test::TestWindowExt,
+};
+
+use crate::disk::model::Space;
+use crate::disk::model::tests::{report, row};
+use crate::disk::module::{DiskModule, KEEP_MS};
+use crate::shell::Shell;
+use crate::strings;
+use crate::testing::fake_breatherd::FakeBreatherd;
+use crate::testing::manual_clock::ManualClock;
+
+const NOW: i64 = 1_765_000_000_000;
+const GB: u64 = 1_000_000_000;
+
+struct Rig {
+    fake: FakeBreatherd,
+    clock: Arc<ManualClock>,
+    run_error: Arc<Mutex<Option<String>>>,
+}
+
+impl Rig {
+    fn new() -> Rig {
+        Rig::with(vec![
+            row("sad-fermat", Verdict::Decide, 3 * GB),
+            row("old-done", Verdict::Delete, GB),
+        ])
+    }
+
+    fn with(rows: Vec<breather_proto::storage::WorktreeRow>) -> Rig {
+        let fake = FakeBreatherd::start();
+        let run_error: Arc<Mutex<Option<String>>> = Arc::default();
+        let err = run_error.clone();
+        fake.answer(move |req| {
+            let scan = report(RunKind::Scan, NOW - 60_000, rows.clone());
+            Some(match req {
+                Request::StorageReport => Response::StorageReport(Some(scan)),
+                Request::StorageLog { .. } => {
+                    Response::StorageLog(vec![breather_proto::storage::ReportSummary::of(&scan)])
+                }
+                Request::StorageAuto { .. } => Response::StorageAuto { enabled: false },
+                Request::StorageRun { .. } => match err.lock().ok()?.clone() {
+                    Some(e) => Response::Error(e),
+                    None => Response::Done("storage run started".into()),
+                },
+                _ => return None,
+            })
+        });
+        Rig {
+            fake,
+            clock: Arc::new(ManualClock::new(NOW)),
+            run_error,
+        }
+    }
+
+    fn runs(&self) -> Vec<StorageVerb> {
+        self.fake
+            .requests()
+            .into_iter()
+            .filter_map(|r| match r {
+                Request::StorageRun { verb } => Some(verb),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn polls(&self) -> usize {
+        self.fake
+            .requests()
+            .iter()
+            .filter(|r| matches!(r, Request::StorageLog { .. }))
+            .count()
+    }
+
+    /// Lets the worker thread answer, then the app apply its events.
+    fn wait(&self, cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+        for _ in 0..1000 {
+            cx.run_until_parked();
+            if done(cx) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("condition not reached");
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.clock.close();
+    }
+}
+
+struct App {
+    window: WindowHandle<Root>,
+    shell: gpui_kit::Entity<Shell>,
+}
+
+fn open(cx: &mut TestAppContext, rig: &Rig) -> App {
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::shell::init(cx);
+    });
+    let sock = rig.fake.path().to_path_buf();
+    let clock = rig.clock.clone();
+    let space = Box::new(|| {
+        Some(Space {
+            free: 46 * GB,
+            total: 460 * GB,
+        })
+    });
+    let module = cx.update(|cx| DiskModule::start_with(sock, clock, space, cx));
+    let mut shell = None;
+    let window = cx.open_window(size(px(1200.0), px(800.0)), |window, cx| {
+        let s = cx.new(|_| Shell::new(vec![Box::new(module)]));
+        shell = Some(s.clone());
+        Root::new(s, window, cx)
+    });
+    let shell = shell.expect("the window ran its builder");
+    let app = App { window, shell };
+    app.render(cx);
+    app
+}
+
+impl App {
+    fn render(&self, cx: &mut TestAppContext) {
+        cx.update_window(self.window.into(), |_, w, cx| w.render_frame(cx))
+            .expect("window is open");
+    }
+
+    fn click(&self, cx: &mut TestAppContext, id: impl Into<gpui_kit::ElementId>) {
+        let id = id.into();
+        cx.update_window(self.window.into(), |_, w, cx| w.click(id, cx))
+            .expect("window is open");
+        cx.run_until_parked();
+        self.render(cx);
+    }
+
+    fn has_id(&self, cx: &mut TestAppContext, id: &str) -> bool {
+        self.render(cx);
+        let id = id.to_string();
+        cx.update_window(self.window.into(), |_, w, _| w.try_find(id).is_some())
+            .expect("window is open")
+    }
+
+    fn shows(&self, cx: &mut TestAppContext, text: &str) -> bool {
+        self.render(cx);
+        cx.update_window(self.window.into(), |_, w, _| {
+            texts(w).iter().any(|t| t == text)
+        })
+        .expect("window is open")
+    }
+}
+
+fn texts(window: &Window) -> Vec<String> {
+    test_support::texts(window)
+        .iter()
+        .map(|t| t.text().to_string())
+        .collect()
+}
+
+const ITEM: &str = "/Users/me/dev/breather/.claude/worktrees/sad-fermat";
+
+/// Opens the app on the worktree page of `sad-fermat`.
+fn open_item(cx: &mut TestAppContext, rig: &Rig) -> App {
+    let app = open(cx, rig);
+    let row = format!("row-wt:{ITEM}");
+    rig.wait(cx, |cx| app.has_id(cx, &row));
+    app.click(cx, row.clone());
+    assert!(app.has_id(cx, "disk-delete"));
+    app
+}
+
+fn act(action: Action) -> StorageVerb {
+    StorageVerb::Act {
+        path: ITEM.to_string(),
+        action,
+    }
+}
+
+#[gpui_kit::test]
+fn delete_asks_then_sends_act(cx: &mut TestAppContext) {
+    let rig = Rig::new();
+    let app = open_item(cx, &rig);
+    app.click(cx, "disk-delete");
+    assert!(app.shows(cx, strings::CONFIRM_DELETE));
+    std::thread::sleep(Duration::from_millis(100));
+    cx.run_until_parked();
+    assert!(rig.runs().is_empty(), "nothing sent before the yes");
+
+    let polls = rig.polls();
+    app.click(cx, "confirm-yes");
+    rig.wait(cx, |_| !rig.runs().is_empty());
+    assert_eq!(rig.runs(), [act(Action::Delete)]);
+    rig.wait(cx, |_| rig.polls() > polls);
+    assert!(!app.shows(cx, strings::CONFIRM_DELETE));
+    rig.wait(cx, |cx| app.shows(cx, strings::DELETE_STARTED));
+}
+
+#[gpui_kit::test]
+fn lighten_sends_act_at_once(cx: &mut TestAppContext) {
+    let rig = Rig::new();
+    let app = open_item(cx, &rig);
+    app.click(cx, "disk-lighten");
+    rig.wait(cx, |_| !rig.runs().is_empty());
+    assert_eq!(rig.runs(), [act(Action::Lighten)]);
+    assert!(!app.shows(cx, strings::CONFIRM_DELETE));
+}
+
+#[gpui_kit::test]
+fn keep_snoozes_for_30_days(cx: &mut TestAppContext) {
+    let rig = Rig::new();
+    let app = open_item(cx, &rig);
+    app.click(cx, "disk-keep");
+    rig.wait(cx, |_| !rig.runs().is_empty());
+    assert_eq!(
+        rig.runs(),
+        [act(Action::Keep {
+            until_ms: NOW + KEEP_MS
+        })]
+    );
+}
+
+#[gpui_kit::test]
+fn run_now_sends_clean(cx: &mut TestAppContext) {
+    let rig = Rig::new();
+    let app = open(cx, &rig);
+    rig.wait(cx, |cx| app.shows(cx, "46 GB"));
+    app.click(cx, "disk-clean-now");
+    rig.wait(cx, |_| !rig.runs().is_empty());
+    assert_eq!(rig.runs(), [StorageVerb::Clean]);
+    rig.wait(cx, |cx| app.shows(cx, strings::CLEAN_STARTED));
+}
+
+#[gpui_kit::test]
+fn overview_says_when_automatic_cleaning_is_off(cx: &mut TestAppContext) {
+    let rig = Rig::new();
+    let app = open(cx, &rig);
+    rig.wait(cx, |cx| app.shows(cx, strings::AUTO_OFF));
+    assert!(!app.shows(cx, strings::NEXT_CLEAN));
+    // Cleaning by hand still works.
+    app.click(cx, "disk-clean-now");
+    rig.wait(cx, |_| rig.runs() == [StorageVerb::Clean]);
+}
+
+#[gpui_kit::test]
+fn a_run_in_progress_shows_a_toast(cx: &mut TestAppContext) {
+    let rig = Rig::new();
+    *rig.run_error.lock().expect("lock") =
+        Some("a storage run is already queued or running".into());
+    let app = open(cx, &rig);
+    rig.wait(cx, |cx| app.shows(cx, "46 GB"));
+    app.click(cx, "disk-clean-now");
+    rig.wait(cx, |cx| app.shows(cx, strings::RUN_BUSY));
+}
+
+#[gpui_kit::test]
+fn a_hidden_item_is_picked_from_the_more_page_and_the_list_folds_again(cx: &mut TestAppContext) {
+    let rows = (0..6u64)
+        .map(|i| row(&format!("w{i}"), Verdict::Decide, (10 - i) * GB))
+        .collect();
+    let rig = Rig::with(rows);
+    let app = open(cx, &rig);
+    rig.wait(cx, |cx| app.has_id(cx, "row-more"));
+    app.click(cx, "row-more");
+    assert!(app.shows(cx, strings::MORE_PAGE));
+
+    let fifth = "/Users/me/dev/breather/.claude/worktrees/w4";
+    let fifth_row = format!("row-wt:{fifth}");
+    assert!(!app.has_id(cx, &fifth_row), "hidden before the pick");
+    app.click(cx, ("disk-more", 0usize));
+    let selected = cx.update(|cx| app.shell.read(cx).selected_row());
+    assert_eq!(selected.as_deref(), Some(format!("wt:{fifth}").as_str()));
+    assert!(app.has_id(cx, &fifth_row));
+    assert!(app.has_id(cx, "disk-delete"), "the worktree page is shown");
+    assert!(app.shows(cx, strings::SHOW_LESS));
+
+    app.click(cx, "row-more");
+    assert!(!app.has_id(cx, &fifth_row), "folded again");
+    assert!(app.shows(cx, "+2 more"));
+}

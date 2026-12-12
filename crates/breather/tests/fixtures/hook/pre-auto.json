@@ -1,0 +1,18 @@
+{
+  "cwd": "/Users/dev/dev/breather",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PreToolUse",
+  "permission_mode": "auto",
+  "prompt_id": "f12e70bf-0b4e-410a-afc4-f83cd14efceb",
+  "scratchpad_dir": "/private/tmp/claude-501/-Users-dev-breather/30ebd6e7-cf8d-463b-bf33-b570bd860b74/scratchpad",
+  "session_id": "30ebd6e7-cf8d-463b-bf33-b570bd860b74",
+  "tool_input": {
+    "command": "pnpm gate",
+    "description": "Confirm typecheck exit code",
+    "timeout": 600000
+  },
+  "tool_name": "Bash",
+  "tool_use_id": "toolu_01PHgukU42vF63xD3TrXmEgW"
+}

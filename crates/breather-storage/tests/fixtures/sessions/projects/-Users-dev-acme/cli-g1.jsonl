@@ -1,0 +1,4 @@
+{"parentUuid":null,"isSidechain":false,"userType":"external","cwd":"/Users/dev/acme","sessionId":"cli-g1","version":"2.1.0","gitBranch":"main","type":"user","message":{"role":"user","content":"start"},"uuid":"u-1","timestamp":"2026-11-20T08:00:00.000Z"}
+{"type":"relocated","relocatedCwd":"/Users/dev/acme/.claude/worktrees/gamma","sessionId":"cli-g1"}
+{"parentUuid":"u-1","isSidechain":false,"userType":"external","cwd":"/Users/dev/acme/.claude/worktrees/gamma","sessionId":"cli-g1","type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"a nested \"cwd\":\"/Users/dev/elsewhere\" inside text"}]},"uuid":"u-2","timestamp":"2026-11-20T08:05:00.000Z"}
+{"parentUuid":"u-2","type":"user","cwd":"/Users/dev/acme/.claude/worktrees/gam

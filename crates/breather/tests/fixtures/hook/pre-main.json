@@ -1,0 +1,18 @@
+{
+  "cwd": "/Users/dev/dev/breather",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PreToolUse",
+  "permission_mode": "default",
+  "prompt_id": "e73acb5b-069e-40c6-8aac-31259a33ab3f",
+  "scratchpad_dir": "/private/tmp/claude-501/-Users-dev-breather/2b4bf5ce-6cc7-463d-a154-0b0f1c9a24ac/scratchpad",
+  "session_id": "2b4bf5ce-6cc7-463d-a154-0b0f1c9a24ac",
+  "tool_input": {
+    "command": "pnpm gate",
+    "description": "Run TypeScript type check",
+    "timeout": 600000
+  },
+  "tool_name": "Bash",
+  "tool_use_id": "toolu_01SbNgL5EW3NuHEVEQLh7AcK"
+}

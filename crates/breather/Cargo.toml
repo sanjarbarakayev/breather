@@ -1,0 +1,31 @@
+[package]
+name = "breather"
+
+version.workspace = true
+
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+publish.workspace = true
+
+[lib]
+name = "breather"
+path = "src/lib.rs"
+
+[[bin]]
+name = "breather"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = [ "derive" ] }
+breather-proto = { path = "../breather-proto" }
+breather-rules = { path = "../breather-rules" }
+breather-storage = { path = "../breather-storage" }
+libc = "0.2"
+serde_json = "1"
+
+[dev-dependencies]
+breatherd = { path = "../breatherd" }
+tempfile = "3"
