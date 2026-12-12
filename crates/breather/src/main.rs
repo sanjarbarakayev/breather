@@ -92,6 +92,11 @@ enum StorageVerb {
         #[arg(value_enum)]
         state: Switch,
     },
+    /// Confirm you read a dry run, so Breather.app offers a real clean (`off` takes it back)
+    Reviewed {
+        #[arg(value_enum)]
+        state: Option<Switch>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -273,6 +278,9 @@ fn storage_main(verb: Option<StorageVerb>) -> ExitCode {
         Some(StorageVerb::Auto { state }) => StorageCmd::Auto {
             enabled: matches!(state, Switch::On),
         },
+        Some(StorageVerb::Reviewed { state }) => StorageCmd::Reviewed {
+            reviewed: !matches!(state, Some(Switch::Off)),
+        },
     };
     let sock = match client::socket_path() {
         Ok(s) => s,
@@ -288,10 +296,15 @@ fn storage_main(verb: Option<StorageVerb>) -> ExitCode {
         err("breather: HOME is unset or not absolute");
         return ExitCode::FAILURE;
     };
-    if !matches!(cmd, StorageCmd::Show | StorageCmd::Auto { .. }) {
+    if !matches!(
+        cmd,
+        StorageCmd::Show | StorageCmd::Auto { .. } | StorageCmd::Reviewed { .. }
+    ) {
         storage::background();
     }
-    let done = storage::execute(cmd, &Env::for_home(&home), &sock);
+    let mut env = Env::for_home(&home);
+    env.sessions.cache = storage::session_cache(&sock);
+    let done = storage::execute(cmd, &env, &sock);
     if done.code == 0 {
         let _ = write!(io::stdout().lock(), "{}", done.out);
     } else {

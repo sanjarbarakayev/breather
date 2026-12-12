@@ -11,6 +11,7 @@ fn fixture_roots() -> SessionRoots {
         projects: base.join("projects"),
         live_sessions: base.join("sessions"),
         registry: base.join("git-worktrees.json"),
+        cache: None,
     }
 }
 
@@ -147,6 +148,7 @@ fn unreadable_files_are_skipped() {
         projects: dir.path().join("missing-projects"),
         live_sessions: dir.path().join("sessions"),
         registry: dir.path().join("git-worktrees.json"),
+        cache: None,
     };
     std::fs::create_dir(&roots.live_sessions).unwrap();
     std::fs::write(roots.live_sessions.join("77.json"), "{\"pid\":").unwrap();
@@ -183,6 +185,7 @@ fn temp_roots(dir: &Path) -> SessionRoots {
         projects: dir.join("projects"),
         live_sessions: dir.join("sessions"),
         registry: dir.join("git-worktrees.json"),
+        cache: None,
     }
 }
 

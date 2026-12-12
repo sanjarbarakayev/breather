@@ -123,13 +123,15 @@ bundle of commits that exist nowhere else, staged changes as patches, and local 
 only ever removes a merged, clean worktree, so its archive is a short summary. If the archive cannot be
 written, nothing is deleted. Breather never runs `git worktree prune`.
 
-Automatic cleanup is off until you turn it on. When on, it runs daily at 13:00 and whenever free disk
+A real clean, by hand or automatic, is refused until you have read a dry run and confirmed it with
+`breather storage reviewed`. Automatic cleanup is also off until you turn it on. When on, it runs daily at 13:00 and whenever free disk
 drops below 30 GB. Merged worktrees go on every run. Caches (`pnpm store prune`, the npm cache, Docker
 build cache and dangling images, Xcode DerivedData) are cleared only while free disk is under 40 GB.
 
 ```sh
 breather storage                  # the last report
 breather storage clean --dry-run  # what would go; changes nothing
+breather storage reviewed         # confirm you read the dry run (off takes it back)
 breather storage clean            # clean now
 breather storage auto on          # turn automatic cleanup on (off turns it back off)
 ```

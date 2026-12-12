@@ -132,6 +132,42 @@ fn cli_dry_run_prints_plan() {
 }
 
 #[test]
+fn dry_run_lists_each_removal_and_never_a_freed_figure() {
+    let lab = lab();
+    let (_dir, sock) = no_daemon();
+    let done = execute(Cmd::Clean { dry_run: true }, &lab.env(), &sock);
+    let out = &done.out;
+    let wt = lab.worktree.display().to_string();
+    let repo = lab.home.join("dev/acme").display().to_string();
+    assert!(out.starts_with("dry run: free now 10.7 GB\n"), "{out}");
+    assert!(!out.contains("freed"), "{out}");
+    assert!(out.contains("worktrees: would remove 1\n"), "{out}");
+    let line = out
+        .lines()
+        .find(|l| l.starts_with(&format!("would remove {wt} ")))
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(line.contains(&format!("repo {repo}")), "{line}");
+    assert!(line.contains("about "), "{line}");
+    assert!(line.ends_with(": merged and clean"), "{line}");
+
+    // A snoozed worktree is skipped, and the line says why.
+    let keep = Cmd::Act {
+        path: lab.worktree.clone(),
+        action: Action::Keep {
+            until_ms: i64::MAX / 2,
+        },
+    };
+    assert_eq!(execute(keep, &lab.env(), &sock).code, 0);
+    let out = execute(Cmd::Clean { dry_run: true }, &lab.env(), &sock).out;
+    assert!(out.contains("worktrees: would remove 0, 1 held\n"), "{out}");
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with(&format!("held {wt}: kept by hand for "))),
+        "{out}"
+    );
+}
+
+#[test]
 fn cli_sends_report_to_breatherd() {
     let lab = lab();
     let d = Daemon::start(GREEN);
@@ -233,6 +269,24 @@ fn binary_wires_storage_subcommands() {
     assert!(String::from_utf8_lossy(&act.stderr).contains("no such worktree"));
     let bad = breather(&["storage", "act", gone.to_str().unwrap(), "explode"]);
     assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+    // No breatherd in the temp home: the verb is wired, the daemon is missing.
+    let reviewed = breather(&["storage", "reviewed"]);
+    assert_eq!(reviewed.status.code(), Some(2), "{reviewed:?}");
+}
+
+#[test]
+fn reviewed_marks_the_dry_run_as_read() {
+    let lab = lab();
+    let d = Daemon::start(GREEN);
+    let yes = execute(Cmd::Reviewed { reviewed: true }, &lab.env(), &d.sock());
+    assert_eq!(yes.code, 0, "{}", yes.out);
+    assert!(yes.out.contains("dry run reviewed: yes"), "{}", yes.out);
+    assert_eq!(
+        breather::client::request(&d.sock(), &Request::StorageReviewed { reviewed: None }).ok(),
+        Some(Response::StorageReviewed { reviewed: true })
+    );
+    let no = execute(Cmd::Reviewed { reviewed: false }, &lab.env(), &d.sock());
+    assert!(no.out.contains("dry run reviewed: no"), "{}", no.out);
 }
 
 /// Holds `<breatherd home>/storage/run.lock` the way a running `breather storage` does.

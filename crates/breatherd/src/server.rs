@@ -11,7 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use breather_proto::{JobRef, Request, Response, read_frame, write_frame};
+use breather_proto::{JobRef, Request, Response, StorageVerb, read_frame, write_frame};
 use breather_rules::HeavyRules;
 
 use crate::hub::{Shared, now_ms};
@@ -364,6 +364,21 @@ fn respond(req: Request, ctx: &Ctx) -> Response {
                 enabled: crate::storage::auto_enabled(&ctx.store),
             }
         }
+        Request::StorageReviewed { reviewed } => {
+            if let Some(yes) = reviewed
+                && let Err(e) = crate::storage::set_reviewed(&ctx.store, yes)
+            {
+                return Response::Error(format!("{e:#}"));
+            }
+            Response::StorageReviewed {
+                reviewed: crate::storage::reviewed(&ctx.store),
+            }
+        }
+        Request::StorageRun {
+            verb: StorageVerb::Clean,
+        } if !crate::storage::reviewed(&ctx.store) => Response::Error(
+            "review a dry run first, then confirm with: breather storage reviewed".into(),
+        ),
         Request::StorageRun { verb } => match ctx.storage.request(&ctx.store, now_ms(), &verb) {
             Ok(()) => Response::Done("storage run started".into()),
             Err(e) => Response::Error(e),

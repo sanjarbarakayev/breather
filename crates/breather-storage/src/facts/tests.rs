@@ -400,6 +400,7 @@ fn unreadable_sessions_taint_only_their_worktrees() {
         projects: stores.join("projects"),
         live_sessions: stores.join("sessions"),
         registry: stores.join("git-worktrees.json"),
+        cache: None,
     };
     let tdir = roots.projects.join(encode_cwd(&ours));
     std::fs::create_dir_all(&tdir).unwrap();

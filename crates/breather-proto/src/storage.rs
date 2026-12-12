@@ -260,7 +260,8 @@ pub struct Report {
     pub kind: RunKind,
     pub started_ms: i64,
     pub finished_ms: i64,
-    /// statvfs readings; `None` when one failed.
+    /// statvfs readings; `None` when one failed. A dry run has no `free_before`:
+    /// its one reading is `free_after` ("free now"), so it never shows a freed figure.
     pub free_before: Option<u64>,
     pub free_after: Option<u64>,
     pub steps: Vec<StepResult>,

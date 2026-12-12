@@ -236,6 +236,8 @@ pub enum RunEvent {
 pub enum StorageVerb {
     Scan,
     Clean,
+    /// `breather storage clean --dry-run`: what a clean would do, changing nothing.
+    DryRun,
     Act {
         path: String,
         action: storage::Action,
@@ -304,6 +306,11 @@ pub enum Request {
     StorageAuto {
         enabled: Option<bool>,
     },
+    /// Reads or sets whether the user has reviewed a dry run; until then Breather.app offers
+    /// only dry runs and breatherd refuses a requested clean. Off by default.
+    StorageReviewed {
+        reviewed: Option<bool>,
+    },
     /// Starts a storage run through the queue; refused while one is queued or running.
     StorageRun {
         verb: StorageVerb,
@@ -344,5 +351,8 @@ pub enum Response {
     StorageLog(Vec<storage::ReportSummary>),
     StorageAuto {
         enabled: bool,
+    },
+    StorageReviewed {
+        reviewed: bool,
     },
 }

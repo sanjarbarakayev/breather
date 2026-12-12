@@ -32,6 +32,8 @@ pub struct Data {
     pub log: Vec<ReportSummary>,
     /// breatherd's automatic runs; `None` when unknown.
     pub auto: Option<bool>,
+    /// The user has reviewed a dry run (`breather storage reviewed`); `None` when unknown.
+    pub reviewed: Option<bool>,
     pub space: Option<Space>,
     pub connected: bool,
 }
@@ -136,11 +138,16 @@ impl Worker {
             Some(Response::StorageAuto { enabled }) => Some(enabled),
             _ => None,
         };
+        let reviewed = match self.ask(&Request::StorageReviewed { reviewed: None }) {
+            Some(Response::StorageReviewed { reviewed }) => Some(reviewed),
+            _ => None,
+        };
         match (newest, log) {
             (Some(report), Some(log)) => Data {
                 report,
                 log,
                 auto,
+                reviewed,
                 space,
                 connected: true,
             },
@@ -148,6 +155,7 @@ impl Worker {
                 report: last.and_then(|d| d.report.clone()),
                 log: last.map(|d| d.log.clone()).unwrap_or_default(),
                 auto: last.and_then(|d| d.auto),
+                reviewed: last.and_then(|d| d.reviewed),
                 space,
                 connected: false,
             },

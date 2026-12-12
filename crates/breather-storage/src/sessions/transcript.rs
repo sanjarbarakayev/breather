@@ -3,7 +3,12 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+/// Version of what `scan_transcript` picks out and how. Bump it whenever the keys, the
+/// line handling or the matching rules that use them change: cached results of an
+/// older version are then dropped and every transcript is read again.
+pub(super) const SCANNER_VERSION: u32 = 2;
 
 /// Lines up to this size are searched whole; longer ones (tool output) only at both ends.
 const FULL_LINE: usize = 64 * 1024;
@@ -21,8 +26,8 @@ pub(super) struct Transcript {
 
 /// Reads a transcript line by line without parsing message bodies: only the
 /// `cwd`, `relocatedCwd`, `customTitle` and `timestamp` keys are picked out.
-pub(super) fn scan_transcript(path: &Path) -> io::Result<Transcript> {
-    let mut reader = BufReader::with_capacity(1 << 20, fs::File::open(path)?);
+pub(super) fn scan_transcript(file: fs::File) -> io::Result<Transcript> {
+    let mut reader = BufReader::with_capacity(1 << 20, file);
     let mut t = Transcript::default();
     let mut line = Vec::new();
     loop {

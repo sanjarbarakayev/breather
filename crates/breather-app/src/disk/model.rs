@@ -153,6 +153,8 @@ pub struct DiskModel {
     has_data: bool,
     /// breatherd's automatic runs; `None` when it could not be read.
     auto: Option<bool>,
+    /// The user has reviewed a dry run; `None` (unknown) counts as not yet.
+    reviewed: Option<bool>,
 }
 
 /// Is `r` still waiting on the user at `now_ms`?
@@ -348,11 +350,55 @@ impl DiskModel {
             now_ms,
             has_data: report.is_some() || !log.is_empty(),
             auto: None,
+            reviewed: None,
         }
     }
 
     pub fn with_auto(self, auto: Option<bool>) -> DiskModel {
         DiskModel { auto, ..self }
+    }
+
+    pub fn with_reviewed(self, reviewed: Option<bool>) -> DiskModel {
+        DiskModel { reviewed, ..self }
+    }
+
+    /// Only a known yes: until then the clean button runs a dry run.
+    pub fn reviewed(&self) -> bool {
+        self.reviewed == Some(true)
+    }
+
+    pub fn clean_label(&self) -> &'static str {
+        if self.reviewed() {
+            strings::CLEAN_NOW
+        } else {
+            strings::REVIEW_RUN
+        }
+    }
+
+    /// Worktrees the newest dry run would remove, largest first.
+    pub fn would_remove(&self) -> Vec<&WorktreeRow> {
+        self.largest(|r| matches!(r.outcome, Some(Outcome::WouldRemove)))
+    }
+
+    /// Delete verdicts the newest run left alone because the user kept them.
+    pub fn held(&self) -> Vec<&WorktreeRow> {
+        self.largest(|r| {
+            r.verdict == Verdict::Delete
+                && matches!(
+                    r.outcome,
+                    Some(Outcome::Snoozed { .. } | Outcome::SnoozeFailed { .. })
+                )
+        })
+    }
+
+    fn largest(&self, pick: impl Fn(&WorktreeRow) -> bool) -> Vec<&WorktreeRow> {
+        let mut v: Vec<&WorktreeRow> = self.items.iter().filter(|r| pick(r)).collect();
+        v.sort_by(|a, b| {
+            b.size_estimate
+                .cmp(&a.size_estimate)
+                .then(a.path.cmp(&b.path))
+        });
+        v
     }
 
     /// The line about automatic cleaning; nothing while its state is unknown.
@@ -390,17 +436,7 @@ impl DiskModel {
 
     /// Decide worktrees, largest first.
     pub fn decide(&self) -> Vec<&WorktreeRow> {
-        let mut v: Vec<&WorktreeRow> = self
-            .items
-            .iter()
-            .filter(|r| decides(r, self.now_ms))
-            .collect();
-        v.sort_by(|a, b| {
-            b.size_estimate
-                .cmp(&a.size_estimate)
-                .then(a.path.cmp(&b.path))
-        });
-        v
+        self.largest(|r| decides(r, self.now_ms))
     }
 
     pub fn badge(&self) -> Option<u32> {

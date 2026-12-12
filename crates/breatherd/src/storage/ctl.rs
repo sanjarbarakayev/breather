@@ -13,7 +13,7 @@ use breather_proto::{StorageVerb, Zone};
 
 use super::{
     LAST_CLEAN_SETTING, LAST_DAILY_SETTING, LocalTime, StorageTrigger, auto_enabled, local_time,
-    spawn_run,
+    reviewed, spawn_run,
 };
 use crate::store::Store;
 
@@ -86,7 +86,8 @@ impl Storage {
         self.lock().trigger.clone()
     }
 
-    /// Reaps a finished child and starts a run if one is due and automatic runs are on.
+    /// Reaps a finished child and starts a run if one is due, automatic runs are on and a
+    /// dry run has been reviewed (an automatic run is a real clean).
     /// Called from an existing loop.
     pub fn tick(
         &self,
@@ -101,7 +102,7 @@ impl Storage {
         self.stop_if_timed_out(now_ms);
         let mut inner = self.lock();
         reap(&mut inner);
-        if inner.busy(now_ms) || !auto_enabled(store) {
+        if inner.busy(now_ms) || !auto_enabled(store) || !reviewed(store) {
             return Ok(None);
         }
         let local = local_time(now_ms);
@@ -416,9 +417,23 @@ mod tests {
     }
 
     #[test]
+    fn auto_on_but_unreviewed_never_spawns() {
+        let r = spawn_marker();
+        set_auto(&r.store, true).unwrap();
+        let low = 1 << 30;
+        assert!(matches!(
+            r.storage.tick(&r.store, now_ms(), low, Zone::Green),
+            Ok(None)
+        ));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!spawned(&r));
+    }
+
+    #[test]
     fn auto_on_spawns_when_due() {
         let r = spawn_marker();
         set_auto(&r.store, true).unwrap();
+        crate::storage::set_reviewed(&r.store, true).unwrap();
         assert!(auto_enabled(&r.store));
         let low = 1 << 30;
         assert!(matches!(
@@ -432,6 +447,7 @@ mod tests {
     fn spawn_failure_backs_off_and_is_not_running() {
         let r = rig("");
         set_auto(&r.store, true).unwrap();
+        crate::storage::set_reviewed(&r.store, true).unwrap();
         std::fs::remove_file(r.dir.path().join("bin/breather")).unwrap();
         let low = 1 << 30;
         let now = now_ms();

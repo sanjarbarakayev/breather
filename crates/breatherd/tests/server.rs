@@ -306,6 +306,18 @@ fn storage_run_spawns_one_at_a_time() {
     thread::spawn(move || serve(listener, served));
     let run = |verb| ask(&sock, &Request::StorageRun { verb });
 
+    // A real clean waits until the user has reviewed a dry run.
+    let early = run(StorageVerb::Clean);
+    assert!(
+        matches!(&early, Response::Error(m) if m.contains("breather storage reviewed")),
+        "{early:?}"
+    );
+    ask(
+        &sock,
+        &Request::StorageReviewed {
+            reviewed: Some(true),
+        },
+    );
     assert!(matches!(run(StorageVerb::Clean), Response::Done(_)));
     let second = run(StorageVerb::Scan);
     assert!(
@@ -391,7 +403,7 @@ fn storage_run_refused_when_runs_are_off() {
     let resp = ask(
         &sock,
         &Request::StorageRun {
-            verb: StorageVerb::Clean,
+            verb: StorageVerb::Scan,
         },
     );
     assert!(
@@ -467,6 +479,26 @@ fn request_over_the_cap_is_told_busy() {
         .collect();
     assert_eq!(ask(&sock, &Request::Status), Response::Error("busy".into()));
     drop(held);
+}
+
+#[test]
+fn storage_reviewed_is_off_until_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = start(&dir, false);
+    let reviewed = |reviewed| ask(&sock, &Request::StorageReviewed { reviewed });
+    assert_eq!(
+        reviewed(None),
+        Response::StorageReviewed { reviewed: false }
+    );
+    assert_eq!(
+        reviewed(Some(true)),
+        Response::StorageReviewed { reviewed: true }
+    );
+    assert_eq!(reviewed(None), Response::StorageReviewed { reviewed: true });
+    assert_eq!(
+        reviewed(Some(false)),
+        Response::StorageReviewed { reviewed: false }
+    );
 }
 
 #[test]

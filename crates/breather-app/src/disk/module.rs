@@ -34,6 +34,8 @@ pub struct DiskState {
     model: DiskModel,
     /// The worktree path whose deletion waits for a yes.
     confirm: Option<String>,
+    /// A real clean waits for a yes.
+    confirm_clean: bool,
     toasts: Toasts,
     /// Every Decide row is listed, not only the largest.
     expanded: bool,
@@ -46,16 +48,19 @@ impl DiskState {
             report: None,
             log: Vec::new(),
             auto: None,
+            reviewed: None,
             space: None,
             connected: false,
         };
         DiskState {
             model: DiskModel::new(data.report.as_ref(), &data.log, None, clock.now_ms())
-                .with_auto(data.auto),
+                .with_auto(data.auto)
+                .with_reviewed(data.reviewed),
             tx,
             clock,
             data,
             confirm: None,
+            confirm_clean: false,
             toasts: Toasts::default(),
             expanded: false,
             changed: false,
@@ -72,6 +77,10 @@ impl DiskState {
 
     pub fn confirm(&self) -> Option<&str> {
         self.confirm.as_deref()
+    }
+
+    pub fn confirm_clean(&self) -> bool {
+        self.confirm_clean
     }
 
     pub fn toast(&self) -> Option<&str> {
@@ -104,8 +113,13 @@ impl DiskState {
                     self.data.space,
                     self.clock.now_ms(),
                 )
-                .with_auto(self.data.auto);
+                .with_auto(self.data.auto)
+                .with_reviewed(self.data.reviewed);
                 self.changed = true;
+                // A yes is for the reviewed state it was asked in.
+                if !self.model.reviewed() {
+                    self.confirm_clean = false;
+                }
                 if let Some(path) = &self.confirm
                     && self.model.item(path).is_none()
                 {
@@ -140,6 +154,7 @@ impl DiskState {
 fn started_text(verb: &StorageVerb) -> &'static str {
     match verb {
         StorageVerb::Scan | StorageVerb::Clean => strings::CLEAN_STARTED,
+        StorageVerb::DryRun => strings::REVIEW_STARTED,
         StorageVerb::Act { action, .. } => match action {
             Action::Delete => strings::DELETE_STARTED,
             Action::Lighten => strings::LIGHTEN_STARTED,
@@ -232,8 +247,27 @@ impl Disk {
         self.act(path, Action::Keep { until_ms }, cx);
     }
 
+    /// Before a reviewed dry run this starts one; after, a real clean that asks first.
     pub fn clean_now(&self, cx: &mut App) {
-        self.send(StorageVerb::Clean, cx);
+        if !self.state.borrow().model.reviewed() {
+            self.send(StorageVerb::DryRun, cx);
+            return;
+        }
+        self.state.borrow_mut().confirm_clean = true;
+        self.changed(cx);
+    }
+
+    pub fn confirm_clean_yes(&self, cx: &mut App) {
+        let asked = std::mem::take(&mut self.state.borrow_mut().confirm_clean);
+        if asked {
+            self.send(StorageVerb::Clean, cx);
+        }
+        self.changed(cx);
+    }
+
+    pub fn confirm_clean_no(&self, cx: &mut App) {
+        self.state.borrow_mut().confirm_clean = false;
+        self.changed(cx);
     }
 
     /// Lists every Decide row, so one picked from the "+N more" page can be selected.
@@ -334,7 +368,7 @@ impl Module for DiskModule {
     fn commands(&self) -> Vec<Command> {
         let disk = self.disk.clone();
         vec![Command {
-            label: strings::CLEAN_NOW.to_string(),
+            label: self.disk.state().model().clean_label().to_string(),
             alias: "clean disk".to_string(),
             row: Some(key(&RowId::Overview)),
             run: Box::new(move |cx| disk.clean_now(cx)),

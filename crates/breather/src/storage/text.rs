@@ -111,8 +111,10 @@ fn header(r: &Report) -> String {
         RunKind::DryRun => "dry run",
         RunKind::Act => "act",
     };
-    let free = match (r.free_before, r.free_after) {
-        (Some(b), Some(a)) => {
+    let free = match (r.kind, r.free_before, r.free_after) {
+        // One reading only: what other processes did meanwhile is not ours to claim.
+        (RunKind::DryRun, _, Some(a)) => format!("free now {}", size(a)),
+        (_, Some(b), Some(a)) => {
             let delta = i64::try_from(a).unwrap_or(i64::MAX) - i64::try_from(b).unwrap_or(0);
             format!("free {} -> {} ({})", size(b), size(a), freed(Some(delta)))
         }
@@ -121,13 +123,41 @@ fn header(r: &Report) -> String {
     format!("{kind}: {free}\n")
 }
 
-fn step_line(out: &mut String, s: &StepResult) {
-    let status = match &s.skipped {
-        Some(Skip::DryRun) if !s.paths.is_empty() => {
+/// What a dry run would do to worktrees in this step, and how many it holds back.
+fn would(r: &Report, kind: StepKind) -> Option<String> {
+    let count = |f: fn(&Outcome) -> bool| {
+        r.worktrees
+            .iter()
+            .filter(|w| w.outcome.as_ref().is_some_and(f))
+            .count()
+    };
+    let held = count(|o| matches!(o, Outcome::Snoozed { .. } | Outcome::SnoozeFailed { .. }));
+    let text = match kind {
+        StepKind::Worktrees => format!(
+            "would remove {}",
+            count(|o| matches!(o, Outcome::WouldRemove))
+        ),
+        StepKind::Lighten => format!(
+            "would lighten {}",
+            count(|o| matches!(o, Outcome::WouldLighten { .. }))
+        ),
+        _ => return None,
+    };
+    // Held rows belong to the worktree step: Delete verdicts are not lightened.
+    Some(match (kind, held) {
+        (StepKind::Worktrees, 1..) => format!("{text}, {held} held"),
+        _ => text,
+    })
+}
+
+fn step_line(out: &mut String, r: &Report, s: &StepResult) {
+    let status = match (&s.skipped, would(r, s.kind)) {
+        (Some(Skip::DryRun), _) if !s.paths.is_empty() => {
             format!("would remove {} folders", s.paths.len())
         }
-        Some(skip) => format!("skipped ({})", skip_text(skip)),
-        None => freed(s.freed_measured),
+        (Some(Skip::DryRun), Some(text)) => text,
+        (Some(skip), _) => format!("skipped ({})", skip_text(skip)),
+        (None, _) => freed(s.freed_measured),
     };
     let _ = writeln!(out, "{}: {status}", step_name(s.kind));
     for p in &s.paths {
@@ -135,11 +165,17 @@ fn step_line(out: &mut String, s: &StepResult) {
     }
 }
 
-fn row_line(out: &mut String, row: &WorktreeRow, now_ms: i64) {
+fn days_left(until_ms: i64, now_ms: i64) -> i64 {
+    (until_ms.saturating_sub(now_ms).max(0)).saturating_add(DAY_MS - 1) / DAY_MS
+}
+
+fn row_line(out: &mut String, row: &WorktreeRow, r: &Report) {
     let Some(outcome) = &row.outcome else {
         return;
     };
+    let now_ms = r.finished_ms;
     let p = &row.path;
+    let clicked = r.kind == RunKind::Act;
     let _ = match outcome {
         Outcome::Removed {
             archive,
@@ -149,7 +185,13 @@ fn row_line(out: &mut String, row: &WorktreeRow, now_ms: i64) {
             "removed {p} ({})\narchive {archive}",
             freed(*freed_measured)
         ),
-        Outcome::WouldRemove => writeln!(out, "would remove {p}"),
+        Outcome::WouldRemove => writeln!(
+            out,
+            "would remove {p} (repo {}, about {}): {}",
+            row.repo,
+            size(row.size_estimate),
+            reasons(&row.reasons)
+        ),
         Outcome::Lightened {
             folders,
             errors,
@@ -185,11 +227,15 @@ fn row_line(out: &mut String, row: &WorktreeRow, now_ms: i64) {
             out,
             "not removed {p}: it changed while archiving (archive {archive})"
         ),
-        Outcome::SnoozeFailed { error } => writeln!(out, "keep failed {p}: {error}"),
+        Outcome::SnoozeFailed { error } if clicked => writeln!(out, "keep failed {p}: {error}"),
+        Outcome::SnoozeFailed { error } => writeln!(out, "held {p}: {error}"),
+        Outcome::Snoozed { until_ms } if clicked => {
+            writeln!(out, "kept {p} for {} days", days_left(*until_ms, now_ms))
+        }
         Outcome::Snoozed { until_ms } => writeln!(
             out,
-            "kept {p} for {} days",
-            ((until_ms - now_ms).max(0) + DAY_MS - 1) / DAY_MS
+            "held {p}: kept by hand for {} more days",
+            days_left(*until_ms, now_ms)
         ),
     };
 }
@@ -245,10 +291,10 @@ pub fn render(r: &Report) -> String {
         scan_summary(&mut out, r);
     }
     for s in &r.steps {
-        step_line(&mut out, s);
+        step_line(&mut out, r, s);
     }
     for row in &r.worktrees {
-        row_line(&mut out, row, r.finished_ms);
+        row_line(&mut out, row, r);
     }
     for note in &r.log {
         let _ = writeln!(out, "note: {note}");

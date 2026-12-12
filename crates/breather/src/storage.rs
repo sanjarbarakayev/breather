@@ -32,6 +32,10 @@ pub enum Cmd {
     Auto {
         enabled: bool,
     },
+    /// Record that the user read a dry run: Breather.app then offers a real clean.
+    Reviewed {
+        reviewed: bool,
+    },
 }
 
 /// What to print and the exit code. `warn` goes to stderr and does not fail the run.
@@ -60,6 +64,7 @@ pub fn execute(cmd: Cmd, env: &Env, sock: &Path) -> Done {
     match cmd {
         Cmd::Show => return show(sock),
         Cmd::Auto { enabled } => return auto(sock, Some(enabled)),
+        Cmd::Reviewed { reviewed: yes } => return reviewed(sock, yes),
         _ => {}
     }
     let home = sock.parent().unwrap_or(Path::new("/"));
@@ -81,16 +86,42 @@ pub fn execute(cmd: Cmd, env: &Env, sock: &Path) -> Done {
     match cmd {
         Cmd::Show => show(sock),
         Cmd::Auto { enabled } => auto(sock, Some(enabled)),
+        Cmd::Reviewed { reviewed: yes } => reviewed(sock, yes),
         Cmd::Scan => finish(clean::scan(env), sock, 0),
         Cmd::Clean { dry_run } => finish(clean::clean(env, dry_run), sock, 0),
         Cmd::Act { path, action } => act(env, &path, action, sock),
     }
 }
 
+/// Transcript results kept between runs: `<breatherd home>/storage/session-index.json`.
+pub fn session_cache(sock: &Path) -> Option<PathBuf> {
+    sock.parent().map(|h| h.join("storage/session-index.json"))
+}
+
 /// Reads or sets automatic runs; the answer is the state breatherd now holds.
 fn auto(sock: &Path, enabled: Option<bool>) -> Done {
     match client::request(sock, &Request::StorageAuto { enabled }) {
         Ok(Response::StorageAuto { enabled }) => Done::fail(0, auto_line(enabled)),
+        Ok(Response::Error(msg)) => Done::fail(1, format!("breatherd: {msg}\n")),
+        Ok(_) => Done::fail(1, "breatherd: unexpected response\n".into()),
+        Err(ClientError::NotRunning) => Done::fail(2, "breatherd is not running\n".into()),
+        Err(e) => Done::fail(1, format!("breather: {e}\n")),
+    }
+}
+
+fn reviewed(sock: &Path, yes: bool) -> Done {
+    let req = Request::StorageReviewed {
+        reviewed: Some(yes),
+    };
+    match client::request(sock, &req) {
+        Ok(Response::StorageReviewed { reviewed: true }) => Done::fail(
+            0,
+            "dry run reviewed: yes (Breather.app now offers a real clean)\n".into(),
+        ),
+        Ok(Response::StorageReviewed { reviewed: false }) => Done::fail(
+            0,
+            "dry run reviewed: no (Breather.app offers only dry runs)\n".into(),
+        ),
         Ok(Response::Error(msg)) => Done::fail(1, format!("breatherd: {msg}\n")),
         Ok(_) => Done::fail(1, "breatherd: unexpected response\n".into()),
         Err(ClientError::NotRunning) => Done::fail(2, "breatherd is not running\n".into()),

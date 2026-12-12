@@ -68,8 +68,9 @@ pub(super) fn each_row(
         run.skip(kind, Skip::SnoozesUnreadable);
         return;
     }
-    let mut freed = Some(0i64);
+    let mut freed = (!run.dry_run).then_some(0i64);
     let mut done = 0usize;
+    let mut empty = 0usize;
     let order = oldest_first(&run.rows, pick);
     let total = order.len();
     for i in order {
@@ -77,6 +78,10 @@ pub(super) fn each_row(
             break;
         }
         let outcome = act(run.env, &run.rows[i], run.dry_run);
+        if nothing_to_do(&outcome) {
+            empty += 1;
+            continue;
+        }
         if let Some(row_freed) = outcome_freed(&outcome) {
             freed = freed.zip(row_freed).map(|(a, b)| a.saturating_add(b));
         }
@@ -86,10 +91,21 @@ pub(super) fn each_row(
     run.steps.push(StepResult {
         kind,
         freed_measured: freed,
-        detail: format!("{done} of {total} worktrees handled"),
+        detail: format!("{done} of {} worktrees handled", total - empty),
         skipped: run.dry_run.then_some(Skip::DryRun),
         paths: Vec::new(),
     });
+}
+
+/// A lighten that found no folder: not worth a line in the report.
+fn nothing_to_do(o: &Outcome) -> bool {
+    match o {
+        Outcome::WouldLighten { folders } => folders.is_empty(),
+        Outcome::Lightened {
+            folders, errors, ..
+        } => folders.is_empty() && errors.is_empty(),
+        _ => false,
+    }
 }
 
 /// The measured figure of an outcome that removed something: `Some(None)` when unmeasured.

@@ -43,6 +43,18 @@ pub fn set_auto(store: &crate::store::Store, on: bool) -> anyhow::Result<()> {
     store.set_setting(AUTO_SETTING, if on { "on" } else { "off" })
 }
 
+/// Set by `breather storage reviewed` once the user has read a dry run.
+pub const REVIEWED_SETTING: &str = "storage.reviewed";
+
+/// No when unset or unreadable: a requested clean deletes, so it needs a reviewed dry run.
+pub fn reviewed(store: &crate::store::Store) -> bool {
+    matches!(store.setting(REVIEWED_SETTING), Ok(Some(v)) if v == "yes")
+}
+
+pub fn set_reviewed(store: &crate::store::Store, yes: bool) -> anyhow::Result<()> {
+    store.set_setting(REVIEWED_SETTING, if yes { "yes" } else { "no" })
+}
+
 /// Local calendar day (days since the epoch in the local zone) and hour, 0-23.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalTime {
@@ -108,6 +120,7 @@ impl StorageTrigger {
         let kind = match verb {
             StorageVerb::Scan => RunKind::Scan,
             StorageVerb::Clean => RunKind::Clean,
+            StorageVerb::DryRun => RunKind::DryRun,
             StorageVerb::Act { .. } => RunKind::Act,
         };
         if report.kind == kind && report.started_ms >= since {
@@ -136,6 +149,7 @@ fn verb_args(verb: &StorageVerb) -> Vec<OsString> {
     let words: Vec<String> = match verb {
         StorageVerb::Scan => vec!["scan".into()],
         StorageVerb::Clean => vec!["clean".into()],
+        StorageVerb::DryRun => vec!["clean".into(), "--dry-run".into()],
         StorageVerb::Act { path, action } => {
             let mut v = vec!["act".into(), path.clone()];
             match action {
@@ -431,6 +445,21 @@ mod tests {
 
         let err = spawn_run(Path::new("relative/bin"), &StorageVerb::Scan, &log).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn dry_run_verb_is_a_clean_with_dry_run() {
+        assert_eq!(
+            verb_args(&StorageVerb::DryRun),
+            vec![OsString::from("clean"), OsString::from("--dry-run")]
+        );
+        // A dry run is not a clean: it neither spaces nor stands in for the daily run.
+        let mut t = StorageTrigger::default();
+        t.started(T0, at(14), &StorageVerb::DryRun);
+        assert_eq!(t.last_clean_ms, None);
+        assert_eq!(t.last_daily_day, None);
+        t.finished(&report(RunKind::DryRun, T0 + 1));
+        assert!(!t.is_running(T0 + 2));
     }
 
     #[test]

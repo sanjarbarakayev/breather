@@ -31,10 +31,10 @@ pub fn page(disk: &Disk, row: &str, cx: &mut App) -> AnyElement {
     let body = match parse_key(row) {
         RowId::Item(path) => match model.item(&path) {
             Some(r) => item(disk, &state, r, cx),
-            None => overview(disk, model, cx),
+            None => overview(disk, &state, cx),
         },
         RowId::More => more(disk, model, cx),
-        _ => overview(disk, model, cx),
+        _ => overview(disk, &state, cx),
     };
     div()
         .id("disk-page")
@@ -77,8 +77,9 @@ fn muted(text: impl Into<SharedString>, c: &Colors) -> Label {
 
 // ---- overview -----------------------------------------------------------------
 
-fn overview(disk: &Disk, model: &DiskModel, cx: &App) -> AnyElement {
+fn overview(disk: &Disk, state: &DiskState, cx: &App) -> AnyElement {
     let c = theme::colors(cx);
+    let model = state.model();
     let clean = disk.clone();
     let free = model.free().map(size).unwrap_or_else(|| "–".to_string());
     let of = model
@@ -102,18 +103,95 @@ fn overview(disk: &Disk, model: &DiskModel, cx: &App) -> AnyElement {
         .children(model.schedule().map(|t| muted(t, &c)))
         .child(theme::quiet_button(
             "disk-clean-now",
-            strings::CLEAN_NOW,
+            model.clean_label(),
             c.series[0],
             move |_, _, cx| clean.clean_now(cx),
         ));
-
-    div()
+    let confirm = state.confirm_clean().then(|| {
+        let (yes, no) = (disk.clone(), disk.clone());
+        confirm_bar(
+            ("confirm-clean-yes", "confirm-clean-no"),
+            strings::CONFIRM_CLEAN,
+            &c,
+            move |cx| yes.confirm_clean_yes(cx),
+            move |cx| no.confirm_clean_no(cx),
+        )
+    });
+    let page = div()
         .flex()
         .flex_col()
         .child(header)
-        .children(categories(model, &c))
+        .children(confirm.map(|bar| div().mt_3().flex().child(bar)));
+    if !model.has_data() {
+        return page
+            .child(div().mt(px(22.0)).child(muted(strings::NO_REPORT, &c)))
+            .into_any_element();
+    }
+    page.children(categories(model, &c))
+        .children(worktree_list(
+            strings::WOULD_REMOVE_TITLE,
+            Some(strings::WOULD_REMOVE_NOTE),
+            &model.would_remove(),
+            &c,
+        ))
+        .children(worktree_list(strings::HELD_TITLE, None, &model.held(), &c))
         .child(history(model, &c))
         .into_any_element()
+}
+
+/// A titled list of worktrees with repo and size; nothing when `rows` is empty.
+fn worktree_list(
+    title: &'static str,
+    note: Option<&'static str>,
+    rows: &[&WorktreeRow],
+    c: &Colors,
+) -> Option<AnyElement> {
+    if rows.is_empty() {
+        return None;
+    }
+    let line = |r: &&WorktreeRow| {
+        div()
+            .flex()
+            .items_center()
+            .gap_4()
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(c.line)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(theme::text(worktree_name(r), c.text))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .child(muted(format!("{}, {}", repo_name(r), why(r)), c)),
+                    ),
+            )
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .whitespace_nowrap()
+                    .child(theme::text(format!("~{}", size(r.size_estimate)), c.text)),
+            )
+    };
+    Some(
+        div()
+            .mt(px(30.0))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(theme::text(title, c.text)),
+            )
+            .children(note.map(|n| div().mt_1().mb_2().child(muted(n, c))))
+            .children(rows.iter().map(line))
+            .into_any_element(),
+    )
 }
 
 fn cache_size(cache: &Cache) -> String {
@@ -305,8 +383,13 @@ fn fact(f: Fact, c: &Colors) -> AnyElement {
         .into_any_element()
 }
 
-fn confirm_bar(disk: &Disk, c: &Colors) -> AnyElement {
-    let (yes, no) = (disk.clone(), disk.clone());
+fn confirm_bar(
+    (yes_id, no_id): (&'static str, &'static str),
+    question: &'static str,
+    c: &Colors,
+    yes: impl Fn(&mut App) + 'static,
+    no: impl Fn(&mut App) + 'static,
+) -> AnyElement {
     let hover = c.sel;
     div()
         .flex()
@@ -319,27 +402,23 @@ fn confirm_bar(disk: &Disk, c: &Colors) -> AnyElement {
         .border_color(c.line)
         .bg(c.tip_bg)
         .self_start()
-        .child(
-            div()
-                .pr_2()
-                .child(theme::text(strings::CONFIRM_DELETE, c.text)),
-        )
+        .child(div().pr_2().child(theme::text(question, c.text)))
         .child(theme::quiet_button(
-            "confirm-yes",
+            yes_id,
             strings::CONFIRM,
             c.critical,
-            move |_, _, cx| yes.confirm_yes(cx),
+            move |_, _, cx| yes(cx),
         ))
         .child(
             div()
-                .id("confirm-no")
+                .id(no_id)
                 .test_support()
                 .px_3()
                 .py_1p5()
                 .rounded(px(6.0))
                 .cursor_pointer()
                 .hover(move |d| d.bg(hover))
-                .on_click(move |_, _, cx| no.confirm_no(cx))
+                .on_click(move |_, _, cx| no(cx))
                 .child(theme::text(strings::CANCEL, c.text_muted)),
         )
         .into_any_element()
@@ -391,7 +470,16 @@ fn item(disk: &Disk, state: &DiskState, r: &WorktreeRow, cx: &App) -> AnyElement
     };
     let facts = facts::facts(model, r).into_iter().map(|f| fact(f, &c));
 
-    let confirm = (state.confirm() == Some(r.path.as_str())).then(|| confirm_bar(disk, &c));
+    let confirm = (state.confirm() == Some(r.path.as_str())).then(|| {
+        let (yes, no) = (disk.clone(), disk.clone());
+        confirm_bar(
+            ("confirm-yes", "confirm-no"),
+            strings::CONFIRM_DELETE,
+            &c,
+            move |cx| yes.confirm_yes(cx),
+            move |cx| no.confirm_no(cx),
+        )
+    });
     div()
         .flex()
         .flex_col()

@@ -305,3 +305,38 @@ fn schedule_line_follows_the_auto_setting() {
     // Unknown (breatherd down): no claim either way.
     assert_eq!(m(None).schedule(), None);
 }
+
+#[test]
+fn a_dry_run_lists_what_it_would_remove_and_holds() {
+    let mut gone = row("gone", Verdict::Delete, 2 * GB);
+    gone.outcome = Some(Outcome::WouldRemove);
+    let mut held = row("held", Verdict::Delete, GB);
+    held.outcome = Some(Outcome::Snoozed {
+        until_ms: NOW + DAY,
+    });
+    let dry = report(
+        RunKind::DryRun,
+        NOW - 1_000,
+        vec![gone, held, row("a", Verdict::Decide, GB)],
+    );
+    let m = DiskModel::of_reports(std::slice::from_ref(&dry), None, NOW);
+    let names = |v: Vec<&WorktreeRow>| -> Vec<String> {
+        v.iter().map(|r| super::worktree_name(r)).collect()
+    };
+    assert_eq!(names(m.would_remove()), ["gone"]);
+    assert_eq!(names(m.held()), ["held"]);
+}
+
+#[test]
+fn the_clean_button_runs_a_dry_run_until_reviewed() {
+    let m = DiskModel::of_reports(&[], None, NOW);
+    assert!(!m.has_data());
+    assert_eq!(m.clean_label(), strings::REVIEW_RUN);
+    assert_eq!(
+        m.clone().with_reviewed(None).clean_label(),
+        strings::REVIEW_RUN
+    );
+    let reviewed = m.with_reviewed(Some(true));
+    assert_eq!(reviewed.clean_label(), strings::CLEAN_NOW);
+    assert!(reviewed.reviewed());
+}

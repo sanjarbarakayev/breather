@@ -98,6 +98,16 @@ pub const NEXT_CLEAN: &str =
     "Next automatic cleanup: at 13:00, or when free space drops below 30 GB";
 pub const AUTO_OFF: &str = "Automatic cleanup: off";
 pub const CLEAN_NOW: &str = "Clean now";
+/// Until the user has reviewed a dry run, the clean button runs one instead.
+pub const REVIEW_RUN: &str = "Dry run first";
+pub const REVIEW_STARTED: &str = "Dry run started: nothing will be deleted";
+pub const CONFIRM_CLEAN: &str =
+    "Clean up? Merged agent worktrees are archived and deleted, caches are cleared.";
+pub const NO_REPORT: &str = "No report yet: the first scan is running or has not started";
+pub const WOULD_REMOVE_TITLE: &str = "Worktrees a cleanup would remove";
+pub const WOULD_REMOVE_NOTE: &str = "latest dry run, nothing deleted yet";
+pub const HELD_TITLE: &str = "Kept, cleanup leaves these alone";
+pub const HELD_SUB: &str = "kept by hand";
 pub const REST_NOTE: &str = "The remaining ~{rest} is system, apps and documents.";
 pub const WORKTREE_NOTE: &str =
     "Worktree sizes are approximate: their node_modules share space with the pnpm store.";
@@ -392,6 +402,14 @@ pub(crate) const DISK_ALL: &[&str] = &[
     FREE_OF,
     NEXT_CLEAN,
     CLEAN_NOW,
+    REVIEW_RUN,
+    REVIEW_STARTED,
+    CONFIRM_CLEAN,
+    NO_REPORT,
+    WOULD_REMOVE_TITLE,
+    WOULD_REMOVE_NOTE,
+    HELD_TITLE,
+    HELD_SUB,
     REST_NOTE,
     WORKTREE_NOTE,
     HISTORY_TITLE,
@@ -530,6 +548,9 @@ mod tests {
             assert!(!s.is_empty());
             assert!(plain_english(s), "{s:?} has non-English characters");
         }
+        assert!(DISK_ALL.contains(&super::NO_REPORT));
+        assert!(DISK_ALL.contains(&super::REVIEW_RUN));
+        assert!(DISK_ALL.contains(&super::CONFIRM_CLEAN));
     }
 
     #[test]

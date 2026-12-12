@@ -51,6 +51,13 @@ fn storage_requests_round_trip() {
             verb: StorageVerb::Clean,
         },
         Request::StorageRun {
+            verb: StorageVerb::DryRun,
+        },
+        Request::StorageReviewed { reviewed: None },
+        Request::StorageReviewed {
+            reviewed: Some(true),
+        },
+        Request::StorageRun {
             verb: StorageVerb::Act {
                 path: "/w".into(),
                 action: Action::Keep { until_ms: 9 },
@@ -66,6 +73,7 @@ fn storage_responses_round_trip() {
     for resp in [
         Response::StorageReport(None),
         Response::StorageAuto { enabled: false },
+        Response::StorageReviewed { reviewed: true },
         Response::StorageReport(Some(report())),
         Response::StorageLog(vec![ReportSummary::of(&report()); 2]),
     ] {

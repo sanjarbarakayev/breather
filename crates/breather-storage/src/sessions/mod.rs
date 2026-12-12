@@ -1,6 +1,6 @@
 //! Which Claude sessions used a worktree.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -9,10 +9,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde_json::Value;
 
+mod cache;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_cache;
 mod transcript;
 
+use cache::Cache;
 use transcript::{Transcript, scan_transcript};
 
 /// One Claude session tied to a worktree.
@@ -43,6 +47,9 @@ pub struct SessionRoots {
     pub projects: PathBuf,
     pub live_sessions: PathBuf,
     pub registry: PathBuf,
+    /// Per-transcript results kept between runs (`<breatherd home>/storage/session-index.json`);
+    /// `None` reads every transcript each time.
+    pub cache: Option<PathBuf>,
 }
 
 /// The clock and pid check used while loading.
@@ -59,6 +66,7 @@ impl SessionRoots {
             projects: home.join(".claude/projects"),
             live_sessions: home.join(".claude/sessions"),
             registry: desktop.join("git-worktrees.json"),
+            cache: None,
         }
     }
 }
@@ -117,6 +125,8 @@ pub struct SessionIndex {
     live: Vec<Live>,
     registry: Vec<RegistryEntry>,
     unreadable: Vec<Unreadable>,
+    /// Transcripts read from disk this load (cache misses).
+    transcript_reads: usize,
 }
 
 impl SessionIndex {
@@ -139,7 +149,7 @@ impl SessionIndex {
             ..SessionIndex::default()
         };
         index.load_desktop(&roots.desktop_sessions);
-        index.load_transcripts(&roots.projects);
+        index.load_transcripts(&roots.projects, roots.cache.as_deref());
         index.load_live(&roots.live_sessions, probe.pid_alive);
         index.load_registry(&roots.registry);
         index
@@ -251,6 +261,11 @@ impl SessionIndex {
         self.registry.iter().find(|e| e.path == worktree).cloned()
     }
 
+    /// How many transcripts this load read from disk rather than the cache.
+    pub fn transcript_reads(&self) -> usize {
+        self.transcript_reads
+    }
+
     /// Every file that could not be read, for the report.
     pub fn unreadable(&self) -> &[Unreadable] {
         &self.unreadable
@@ -321,7 +336,11 @@ impl SessionIndex {
         }
     }
 
-    fn load_transcripts(&mut self, root: &Path) {
+    /// Every transcript is opened (so an unreadable one is marked as before), but
+    /// read only when the cache has no result for its current size and mtime.
+    fn load_transcripts(&mut self, root: &Path, cache_path: Option<&Path>) {
+        let old = Cache::load(cache_path);
+        let mut fresh = BTreeMap::new();
         for dir in self.subdirs(root) {
             let dir_name = dir
                 .file_name()
@@ -334,17 +353,46 @@ impl SessionIndex {
                 let Some(id) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
                     continue;
                 };
-                match scan_transcript(&path) {
-                    Ok(t) => self.transcripts.push(Transcript {
-                        id,
-                        dir: dir_name.clone(),
-                        cwds: t.cwds.iter().map(|c| canon(c)).collect(),
-                        relocated: t.relocated.iter().map(|c| canon(c)).collect(),
-                        ..t
-                    }),
-                    Err(_) => self.mark(StoreKind::Transcript, path, Some(dir_name.clone())),
+                let key = canon(&path).to_string_lossy().into_owned();
+                let opened = fs::File::open(&path);
+                let stamp = opened
+                    .as_ref()
+                    .ok()
+                    .and_then(|f| f.metadata().ok())
+                    .and_then(|m| cache::stamp(&m));
+                let hit = stamp.and_then(|st| old.hit(&key, st));
+                let read = match (hit, opened) {
+                    (Some(t), _) => Ok(t),
+                    (None, Ok(file)) => {
+                        self.transcript_reads += 1;
+                        scan_transcript(file)
+                    }
+                    (None, Err(e)) => Err(e),
+                };
+                let t = match read {
+                    Ok(t) => t,
+                    Err(_) => {
+                        self.mark(StoreKind::Transcript, path, Some(dir_name.clone()));
+                        continue;
+                    }
+                };
+                if let Some(st) = stamp {
+                    fresh.insert(key, Cache::entry(&t, st));
                 }
+                self.transcripts.push(Transcript {
+                    id,
+                    dir: dir_name.clone(),
+                    cwds: t.cwds.iter().map(|c| canon(c)).collect(),
+                    relocated: t.relocated.iter().map(|c| canon(c)).collect(),
+                    ..t
+                });
             }
+        }
+        // Unchanged: no write. A failed write only costs the next run its speed.
+        if let Some(path) = cache_path
+            && fresh != old.files
+        {
+            let _ = Cache::save(path, fresh);
         }
     }
 

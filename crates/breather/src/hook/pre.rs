@@ -61,7 +61,7 @@ fn request(c: &Candidate, input: &Value, env: &Env) -> EnqueueReq {
         _ => Vec::new(),
     };
     let context = context_of(input, &live);
-    // Subagents and headless runs have no one watching, so they wait less.
+    // Nobody watches a subagent or `claude -p` wait: both get the short cap.
     let max_wait_ms = match context {
         HookContext::Interactive => INTERACTIVE_MAX_WAIT_MS,
         HookContext::Subagent | HookContext::Headless => FOREGROUND_MAX_WAIT_MS,
@@ -194,23 +194,22 @@ mod tests {
     }
 
     #[test]
-    fn headless_run_gets_the_short_wait() {
+    fn headless_gets_the_short_wait() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
-            dir.path().join("1.json"),
-            r#"{"pid":1,"sessionId":"s1","entrypoint":"sdk-cli"}"#,
+            dir.path().join("4242.json"),
+            r#"{"pid":4242,"sessionId":"s1","cwd":"/x","entrypoint":"sdk-cli"}"#,
         )
         .unwrap();
         let env = Env {
-            sock: None,
-            home: None,
             sessions: Some(dir.path().to_path_buf()),
+            ..env()
         };
         let input = json!({"session_id": "s1", "tool_name": "Bash",
             "tool_input": {"command": "pnpm gate"}, "cwd": "/x"});
         let c = candidate(&input, &env).unwrap();
         let req = request(&c, &input, &env);
-        assert_eq!(req.max_wait_ms, Some(FOREGROUND_MAX_WAIT_MS));
         assert_eq!(req.context, RunContext::Headless);
+        assert_eq!(req.max_wait_ms, Some(FOREGROUND_MAX_WAIT_MS));
     }
 }

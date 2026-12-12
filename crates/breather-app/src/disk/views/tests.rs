@@ -29,6 +29,13 @@ struct Rig {
     run_error: Arc<Mutex<Option<String>>>,
 }
 
+/// What the fake breatherd holds: the newest report (kind and rows, or none) and the review mark.
+struct Held {
+    kind: RunKind,
+    rows: Option<Vec<breather_proto::storage::WorktreeRow>>,
+    reviewed: bool,
+}
+
 impl Rig {
     fn new() -> Rig {
         Rig::with(vec![
@@ -38,17 +45,51 @@ impl Rig {
     }
 
     fn with(rows: Vec<breather_proto::storage::WorktreeRow>) -> Rig {
+        Rig::holding(Held {
+            kind: RunKind::Scan,
+            rows: Some(rows),
+            reviewed: false,
+        })
+    }
+
+    fn reviewed() -> Rig {
+        Rig::holding(Held {
+            reviewed: true,
+            ..Rig::held()
+        })
+    }
+
+    fn held() -> Held {
+        Held {
+            kind: RunKind::Scan,
+            rows: Some(vec![
+                row("sad-fermat", Verdict::Decide, 3 * GB),
+                row("old-done", Verdict::Delete, GB),
+            ]),
+            reviewed: false,
+        }
+    }
+
+    fn holding(held: Held) -> Rig {
         let fake = FakeBreatherd::start();
         let run_error: Arc<Mutex<Option<String>>> = Arc::default();
         let err = run_error.clone();
         fake.answer(move |req| {
-            let scan = report(RunKind::Scan, NOW - 60_000, rows.clone());
+            let newest = held
+                .rows
+                .clone()
+                .map(|rows| report(held.kind, NOW - 60_000, rows));
+            let log = newest
+                .iter()
+                .map(breather_proto::storage::ReportSummary::of)
+                .collect();
             Some(match req {
-                Request::StorageReport => Response::StorageReport(Some(scan)),
-                Request::StorageLog { .. } => {
-                    Response::StorageLog(vec![breather_proto::storage::ReportSummary::of(&scan)])
-                }
+                Request::StorageReport => Response::StorageReport(newest),
+                Request::StorageLog { .. } => Response::StorageLog(log),
                 Request::StorageAuto { .. } => Response::StorageAuto { enabled: false },
+                Request::StorageReviewed { .. } => Response::StorageReviewed {
+                    reviewed: held.reviewed,
+                },
                 Request::StorageRun { .. } => match err.lock().ok()?.clone() {
                     Some(e) => Response::Error(e),
                     None => Response::Done("storage run started".into()),
@@ -233,14 +274,33 @@ fn keep_snoozes_for_30_days(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn run_now_sends_clean(cx: &mut TestAppContext) {
-    let rig = Rig::new();
+fn reviewed_clean_now_asks_then_sends_clean(cx: &mut TestAppContext) {
+    let rig = Rig::reviewed();
     let app = open(cx, &rig);
-    rig.wait(cx, |cx| app.shows(cx, "46 GB"));
+    rig.wait(cx, |cx| app.shows(cx, strings::CLEAN_NOW));
     app.click(cx, "disk-clean-now");
+    assert!(app.shows(cx, strings::CONFIRM_CLEAN));
+    std::thread::sleep(Duration::from_millis(100));
+    cx.run_until_parked();
+    assert!(rig.runs().is_empty(), "nothing sent before the yes");
+
+    app.click(cx, "confirm-clean-yes");
     rig.wait(cx, |_| !rig.runs().is_empty());
     assert_eq!(rig.runs(), [StorageVerb::Clean]);
+    assert!(!app.shows(cx, strings::CONFIRM_CLEAN));
     rig.wait(cx, |cx| app.shows(cx, strings::CLEAN_STARTED));
+}
+
+#[gpui_kit::test]
+fn before_a_review_the_button_runs_a_dry_run(cx: &mut TestAppContext) {
+    let rig = Rig::new();
+    let app = open(cx, &rig);
+    rig.wait(cx, |cx| app.shows(cx, strings::REVIEW_RUN));
+    assert!(!app.shows(cx, strings::CLEAN_NOW));
+    app.click(cx, "disk-clean-now");
+    rig.wait(cx, |_| !rig.runs().is_empty());
+    assert_eq!(rig.runs(), [StorageVerb::DryRun]);
+    rig.wait(cx, |cx| app.shows(cx, strings::REVIEW_STARTED));
 }
 
 #[gpui_kit::test]
@@ -249,9 +309,34 @@ fn overview_says_when_automatic_cleaning_is_off(cx: &mut TestAppContext) {
     let app = open(cx, &rig);
     rig.wait(cx, |cx| app.shows(cx, strings::AUTO_OFF));
     assert!(!app.shows(cx, strings::NEXT_CLEAN));
-    // Cleaning by hand still works.
+    // Running by hand still works.
     app.click(cx, "disk-clean-now");
-    rig.wait(cx, |_| rig.runs() == [StorageVerb::Clean]);
+    rig.wait(cx, |_| rig.runs() == [StorageVerb::DryRun]);
+}
+
+#[gpui_kit::test]
+fn no_report_yet_says_so(cx: &mut TestAppContext) {
+    let rig = Rig::holding(Held {
+        rows: None,
+        ..Rig::held()
+    });
+    let app = open(cx, &rig);
+    rig.wait(cx, |cx| app.shows(cx, strings::NO_REPORT));
+    assert!(!app.shows(cx, strings::HISTORY_EMPTY));
+}
+
+#[gpui_kit::test]
+fn a_dry_run_shows_what_a_clean_would_remove(cx: &mut TestAppContext) {
+    let mut gone = row("old-done", Verdict::Delete, GB);
+    gone.outcome = Some(breather_proto::storage::Outcome::WouldRemove);
+    let rig = Rig::holding(Held {
+        kind: RunKind::DryRun,
+        rows: Some(vec![gone]),
+        reviewed: false,
+    });
+    let app = open(cx, &rig);
+    rig.wait(cx, |cx| app.shows(cx, strings::WOULD_REMOVE_TITLE));
+    assert!(app.shows(cx, "old-done"));
 }
 
 #[gpui_kit::test]

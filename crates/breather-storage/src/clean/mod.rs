@@ -13,6 +13,8 @@ mod snooze;
 mod tests;
 #[cfg(test)]
 mod tests_act;
+#[cfg(test)]
+mod tests_dry;
 mod worktree;
 
 use std::ffi::CString;
@@ -114,9 +116,12 @@ pub fn clean(env: &Env, dry_run: bool) -> Report {
 /// spot. Steps run in the plan's order. Every step except safe worktree removal
 /// is skipped once disk free is above 40 GB (merged, clean agent
 /// worktrees go on every run); an unreadable disk counts as below the line.
+///
+/// A dry run keeps one reading, `free_after` ("free now"): other writers move the
+/// disk meanwhile, so a before/after pair would pass their bytes off as freed.
 pub fn clean_after(env: &Env, scanned: &Report, dry_run: bool) -> Report {
     let started_ms = env.now();
-    let free_before = env.free();
+    let free_before = if dry_run { None } else { env.free() };
     let mut run = Run {
         env,
         dry_run,

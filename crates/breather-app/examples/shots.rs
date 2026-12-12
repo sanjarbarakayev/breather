@@ -225,6 +225,8 @@ fn answer(req: &Request, data: &Data) -> Option<Response> {
         ),
         // The approved Disk prototype shows the schedule line.
         Request::StorageAuto { .. } => Response::StorageAuto { enabled: true },
+        // ... and the reviewed state's "Clean now" button.
+        Request::StorageReviewed { .. } => Response::StorageReviewed { reviewed: true },
         Request::StorageLog { .. } => Response::StorageLog(
             disk_data::log(now)
                 .iter()
