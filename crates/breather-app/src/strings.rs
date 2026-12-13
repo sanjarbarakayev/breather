@@ -172,6 +172,9 @@ pub const CAT_LIBRARY: &str = "App caches";
 pub const CAT_BUILD: &str = "Build folders";
 pub const STEP_PNPM: &str = "pnpm store prune";
 pub const STEP_BUILD: &str = "build folders";
+pub const CAT_UV: &str = "uv cache";
+pub const CAT_PLAYWRIGHT: &str = "Playwright browsers";
+pub const CAT_STREMIO: &str = "Stremio cache";
 pub const WT_REMOVED: &str = "{n} worktree{s} removed";
 pub const WT_LIGHTENED: &str = "{n} worktree{s} lightened";
 pub const ONE_REMOVED: &str = "{name} removed";
@@ -184,6 +187,18 @@ pub const DELETE_STARTED: &str = "Delete started";
 pub const LIGHTEN_STARTED: &str = "Lighten started";
 pub const KEEP_STARTED: &str = "Kept for 30 days";
 pub const RUN_BUSY: &str = "Another cleanup is still running, try again later";
+pub const RUN_BUSY_NAMED: &str = "Waiting for {job} to finish: {state}";
+pub const RUN_QUEUED: &str = "#{n} in the queue";
+pub const RUN_STARTING: &str = "starting";
+pub const RUN_RUNNING: &str = "running";
+pub const RUN_ARCHIVING: &str = "writing the archive";
+pub const RUN_STOPPED: &str = "Stopped";
+pub const JOB_CLEAN: &str = "cleanup";
+pub const JOB_SCAN: &str = "scan";
+pub const JOB_DRY_RUN: &str = "dry run";
+pub const JOB_DELETE: &str = "deleting {name}";
+pub const JOB_LIGHTEN: &str = "lightening {name}";
+pub const JOB_KEEP: &str = "keeping {name}";
 pub const REFUSED: &str = "breatherd refused: {msg}";
 // Reasons.
 pub const R_MERGED_CLEAN: &str = "merged and clean";
@@ -226,6 +241,8 @@ pub const S_ENOUGH: &str = "enough free space, not needed";
 pub const S_DRY_RUN: &str = "dry run, nothing deleted";
 pub const S_NOT_WORKTREE: &str = "not a worktree";
 pub const S_SNOOZES: &str = "could not read snoozes.json, automatic delete paused";
+pub const S_APP_RUNNING: &str = "{app} is open";
+pub const S_PW_LINKS: &str = "could not read which projects use Playwright";
 
 /// `{n}`, `{size}`, `{name}`... in a Disk string replaced by `value`. For `n`, `{s}` becomes
 /// the English plural ending.
@@ -306,6 +323,8 @@ pub fn skip(s: &breather_proto::storage::Skip) -> String {
         S::DryRun => S_DRY_RUN.to_string(),
         S::NotAWorktree => S_NOT_WORKTREE.to_string(),
         S::SnoozesUnreadable => S_SNOOZES.to_string(),
+        S::AppRunning { app } => fill(S_APP_RUNNING, "app", app),
+        S::PlaywrightLinksUnreadable => S_PW_LINKS.to_string(),
     }
 }
 
@@ -473,6 +492,9 @@ pub(crate) const DISK_ALL: &[&str] = &[
     CAT_BUILD,
     STEP_PNPM,
     STEP_BUILD,
+    CAT_UV,
+    CAT_PLAYWRIGHT,
+    CAT_STREMIO,
     WT_REMOVED,
     WT_LIGHTENED,
     ONE_REMOVED,
@@ -486,6 +508,18 @@ pub(crate) const DISK_ALL: &[&str] = &[
     LIGHTEN_STARTED,
     KEEP_STARTED,
     RUN_BUSY,
+    RUN_BUSY_NAMED,
+    RUN_QUEUED,
+    RUN_STARTING,
+    RUN_RUNNING,
+    RUN_ARCHIVING,
+    RUN_STOPPED,
+    JOB_CLEAN,
+    JOB_SCAN,
+    JOB_DRY_RUN,
+    JOB_DELETE,
+    JOB_LIGHTEN,
+    JOB_KEEP,
     REFUSED,
     R_MERGED_CLEAN,
     R_PARKED,
@@ -525,6 +559,8 @@ pub(crate) const DISK_ALL: &[&str] = &[
     S_DRY_RUN,
     S_NOT_WORKTREE,
     S_SNOOZES,
+    S_APP_RUNNING,
+    S_PW_LINKS,
 ];
 
 /// True when `s` is plain ASCII English: no leftover non-English letters or modifier marks.
@@ -597,6 +633,10 @@ mod tests {
             S::DryRun,
             S::NotAWorktree,
             S::SnoozesUnreadable,
+            S::AppRunning {
+                app: "Stremio".into(),
+            },
+            S::PlaywrightLinksUnreadable,
         ];
         let texts = reasons
             .iter()

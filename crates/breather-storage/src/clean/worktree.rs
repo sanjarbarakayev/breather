@@ -15,7 +15,7 @@ use crate::facts::{Facts, Git, Kind, ProcessCwds, collect_with, is_worktree_top}
 use crate::report::{
     Action, Outcome, Report, RunKind, Skip, StepKind, StepResult, WorktreeRow, row,
 };
-use crate::sessions::{SessionIndex, canon};
+use crate::sessions::{Probe, SessionIndex, canon, pid_alive};
 use crate::tools::Tool;
 use crate::verdict::{Reason, Verdict, judge};
 
@@ -23,9 +23,14 @@ use crate::verdict::{Reason, Verdict, judge};
 // leaves a half-removed tree, which facts then keep as not a worktree top.
 const REMOVE_TIMEOUT: Duration = Duration::from_secs(3600);
 
-/// Facts read now, with a fresh session index and process list.
+/// Facts read now, with a fresh session index (the worktree's Desktop records
+/// read from disk, not the memo) and process list.
 pub(super) fn recheck(env: &Env, main: &Path, wt: &Path) -> Facts {
-    let index = SessionIndex::load(&env.sessions);
+    let probe = Probe {
+        now_ms: crate::facts::now_ms(),
+        pid_alive: &pid_alive,
+    };
+    let index = SessionIndex::load_fresh_for(&env.sessions, &probe, &env.desktop_memo, wt);
     let procs = ProcessCwds::scan(&env.tools);
     collect_with(main, wt, &index, &env.tools, main, &procs)
 }

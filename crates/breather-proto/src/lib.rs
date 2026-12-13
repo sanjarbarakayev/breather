@@ -244,6 +244,31 @@ pub enum StorageVerb {
     },
 }
 
+/// The storage run breatherd holds now, for Breather.app to show and stop.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct StorageNow {
+    pub verb: StorageVerb,
+    /// When breatherd spawned it.
+    pub since_ms: i64,
+    /// The queue id `Stop` takes; `None` until `breather run` has enqueued it.
+    pub queue_id: Option<u64>,
+    pub state: StorageRunState,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum StorageRunState {
+    /// Spawned, not yet in the queue.
+    Starting,
+    Queued {
+        position: u32,
+        eta_ms: Option<u64>,
+    },
+    Running {
+        started_ms: i64,
+    },
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
@@ -315,6 +340,10 @@ pub enum Request {
     StorageRun {
         verb: StorageVerb,
     },
+    /// The storage run queued or running now → `StorageNow`.
+    StorageNow,
+    /// Stops the storage run breatherd holds now (never a job named by a client's id) → `Done`.
+    StorageStop,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -355,4 +384,5 @@ pub enum Response {
     StorageReviewed {
         reviewed: bool,
     },
+    StorageNow(Option<StorageNow>),
 }

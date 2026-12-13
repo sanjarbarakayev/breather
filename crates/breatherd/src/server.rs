@@ -333,6 +333,26 @@ fn respond(req: Request, ctx: &Ctx) -> Response {
             session,
             tool_use_id,
         } => runs::notices(hub, &session, tool_use_id.as_deref()),
+        Request::StorageStop => {
+            // Resolved here, from the child breatherd spawned: an id the app saw before a
+            // restart could name another job by now.
+            let Some(cur) = ctx.storage.current(now_ms()) else {
+                return Response::Error("no storage run to stop".into());
+            };
+            let id = cur.pid.and_then(|pid| hub.lock().queue.by_client(pid));
+            match id {
+                Some(id) => runs::stop(hub, id),
+                None => Response::Error("the storage run is not in the queue yet".into()),
+            }
+        }
+        Request::StorageNow => {
+            let now = now_ms();
+            let current = ctx.storage.current(now);
+            let st = hub.lock();
+            Response::StorageNow(current.map(|cur| {
+                crate::storage::storage_now(&cur, &st.queue, now, &|k, p| st.typical(k, p))
+            }))
+        }
         Request::StorageReport => match ctx.store.newest_full_report() {
             Ok(report) => Response::StorageReport(report),
             Err(e) => Response::Error(e.to_string()),

@@ -11,13 +11,34 @@ use std::time::Duration;
 
 use breather::client::request_with_timeout;
 use breather_proto::storage::{Report, ReportSummary};
-use breather_proto::{Request, Response, StorageVerb};
+use breather_proto::{Request, Response, StorageNow, StorageVerb};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 
 use super::model::Space;
 
 pub const POLL_EVERY: Duration = Duration::from_secs(60);
+/// While a storage run is queued or running, its place and state change by the second.
+pub const BUSY_POLL_EVERY: Duration = Duration::from_secs(5);
 const RETRY_EVERY: Duration = Duration::from_secs(10);
+
+/// How often the worker asks breatherd; shorter in tests.
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    pub poll: Duration,
+    /// While a storage run is on: only its state is asked for.
+    pub busy: Duration,
+    pub retry: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Timing {
+        Timing {
+            poll: POLL_EVERY,
+            busy: BUSY_POLL_EVERY,
+            retry: RETRY_EVERY,
+        }
+    }
+}
 // The newest report carries every worktree: more than a status poll.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const LOG_LIMIT: u32 = 20;
@@ -36,6 +57,16 @@ pub struct Data {
     pub reviewed: Option<bool>,
     pub space: Option<Space>,
     pub connected: bool,
+    /// The storage run breatherd has queued or running.
+    pub now: Option<StorageNow>,
+}
+
+/// What the app asks the worker to send.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ask {
+    Run(StorageVerb),
+    /// breatherd's `StorageStop`: breatherd picks its own run, so no id the app saw is sent.
+    Stop,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -50,8 +81,9 @@ pub enum Reply {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    Data(Data),
+    Data(Box<Data>),
     Reply(StorageVerb, Reply),
+    Stopped(Reply),
 }
 
 /// Free and total bytes of the volume holding `path`.
@@ -75,10 +107,25 @@ pub struct Source;
 
 impl Source {
     /// The event channel closes when the worker thread ends.
-    pub fn spawn(sock: PathBuf, space: SpaceFn) -> (Sender<StorageVerb>, UnboundedReceiver<Event>) {
+    pub fn spawn(sock: PathBuf, space: SpaceFn) -> (Sender<Ask>, UnboundedReceiver<Event>) {
+        Source::spawn_with(sock, space, Timing::default())
+    }
+
+    pub fn spawn_with(
+        sock: PathBuf,
+        space: SpaceFn,
+        timing: Timing,
+    ) -> (Sender<Ask>, UnboundedReceiver<Event>) {
         let (action_tx, action_rx) = mpsc::channel();
         let (event_tx, event_rx) = unbounded();
-        thread::spawn(move || Worker { sock, space }.run(&action_rx, &event_tx));
+        thread::spawn(move || {
+            Worker {
+                sock,
+                space,
+                timing,
+            }
+            .run(&action_rx, &event_tx)
+        });
         (action_tx, event_rx)
     }
 }
@@ -86,36 +133,63 @@ impl Source {
 struct Worker {
     sock: PathBuf,
     space: SpaceFn,
+    timing: Timing,
 }
 
 impl Worker {
-    fn run(self, actions: &Receiver<StorageVerb>, events: &UnboundedSender<Event>) {
+    fn run(self, actions: &Receiver<Ask>, events: &UnboundedSender<Event>) {
         let mut last: Option<Data> = None;
+        let mut data = self.fetch(None);
         loop {
-            let data = self.fetch(last.as_ref());
-            let wait = if data.connected {
-                POLL_EVERY
-            } else {
-                RETRY_EVERY
+            let wait = match (data.connected, data.now.is_some()) {
+                (false, _) => self.timing.retry,
+                (true, true) => self.timing.busy,
+                (true, false) => self.timing.poll,
             };
             // An unchanged poll sends nothing, so the app does not redraw for it.
             if last.as_ref() != Some(&data) {
-                if events.unbounded_send(Event::Data(data.clone())).is_err() {
+                if events
+                    .unbounded_send(Event::Data(Box::new(data.clone())))
+                    .is_err()
+                {
                     return;
                 }
-                last = Some(data);
+                last = Some(data.clone());
             }
             match actions.recv_timeout(wait) {
-                Ok(verb) => {
-                    let reply = self.act(&verb);
-                    if events.unbounded_send(Event::Reply(verb, reply)).is_err() {
+                Ok(ask) => {
+                    let event = match ask {
+                        Ask::Run(verb) => {
+                            let reply = self.act(&verb);
+                            Event::Reply(verb, reply)
+                        }
+                        Ask::Stop => Event::Stopped(self.stop()),
+                    };
+                    if events.unbounded_send(event).is_err() {
                         return;
                     }
+                    data = self.fetch(last.as_ref());
                 }
-                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Timeout) => data = self.poll(&data),
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
+    }
+
+    /// While a run is on only its state is asked for; the full report again once it
+    /// ends (or breatherd stops answering).
+    fn poll(&self, data: &Data) -> Data {
+        if data.connected
+            && data.now.is_some()
+            && let Some(Response::StorageNow(Some(now))) = self.ask(&Request::StorageNow)
+        {
+            return Data {
+                now: Some(now),
+                space: (self.space)(),
+                ..data.clone()
+            };
+        }
+        self.fetch(Some(data))
     }
 
     fn ask(&self, req: &Request) -> Option<Response> {
@@ -142,6 +216,10 @@ impl Worker {
             Some(Response::StorageReviewed { reviewed }) => Some(reviewed),
             _ => None,
         };
+        let now = match self.ask(&Request::StorageNow) {
+            Some(Response::StorageNow(now)) => now,
+            _ => None,
+        };
         match (newest, log) {
             (Some(report), Some(log)) => Data {
                 report,
@@ -150,6 +228,7 @@ impl Worker {
                 reviewed,
                 space,
                 connected: true,
+                now,
             },
             _ => Data {
                 report: last.and_then(|d| d.report.clone()),
@@ -158,6 +237,7 @@ impl Worker {
                 reviewed: last.and_then(|d| d.reviewed),
                 space,
                 connected: false,
+                now: None,
             },
         }
     }
@@ -172,6 +252,14 @@ impl Worker {
             _ => Reply::Down,
         }
     }
+
+    fn stop(&self) -> Reply {
+        match self.ask(&Request::StorageStop) {
+            Some(Response::Done(_)) => Reply::Started,
+            Some(Response::Error(msg)) => Reply::Refused(msg),
+            _ => Reply::Down,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -179,9 +267,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use breather_proto::storage::{ReportSummary, RunKind};
-    use breather_proto::{Request, Response, StorageVerb};
+    use breather_proto::{Request, Response, StorageNow, StorageRunState, StorageVerb};
 
-    use super::{Event, Reply, Source};
+    use super::{Ask, Event, Reply, Source};
     use crate::disk::model::tests::report;
     use crate::testing::fake_breatherd::FakeBreatherd;
 
@@ -225,7 +313,7 @@ mod tests {
         let kinds: Vec<RunKind> = data.log.iter().map(|r| r.kind).collect();
         assert_eq!(kinds, [RunKind::Act, RunKind::Scan]);
 
-        tx.send(StorageVerb::Clean).expect("send");
+        tx.send(Ask::Run(StorageVerb::Clean)).expect("send");
         assert_eq!(next(&mut rx), Event::Reply(StorageVerb::Clean, Reply::Busy));
         let polls = || {
             fake.requests()
@@ -238,5 +326,87 @@ mod tests {
             assert!(Instant::now() < deadline, "no poll after the action");
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn the_run_in_flight_arrives_and_stop_asks_breatherd_to_stop_it() {
+        let now = StorageNow {
+            verb: StorageVerb::Clean,
+            since_ms: 1,
+            queue_id: Some(7),
+            state: StorageRunState::Running { started_ms: 2 },
+        };
+        let held = now.clone();
+        let fake = FakeBreatherd::start();
+        fake.answer(move |req| {
+            Some(match req {
+                Request::StorageReport => Response::StorageReport(None),
+                Request::StorageLog { .. } => Response::StorageLog(vec![]),
+                Request::StorageNow => Response::StorageNow(Some(held.clone())),
+                Request::StorageStop => Response::Done("stopped".into()),
+                _ => return None,
+            })
+        });
+        let (tx, mut rx) = Source::spawn(fake.path().to_path_buf(), Box::new(|| None));
+        let Event::Data(data) = next(&mut rx) else {
+            panic!("data first");
+        };
+        assert_eq!(data.now, Some(now));
+
+        tx.send(Ask::Stop).expect("send");
+        assert_eq!(next(&mut rx), Event::Stopped(Reply::Started));
+        assert!(fake.requests().contains(&Request::StorageStop));
+    }
+
+    #[test]
+    fn while_a_run_is_on_only_its_state_is_polled() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let on = Arc::new(AtomicBool::new(true));
+        let held = on.clone();
+        let fake = FakeBreatherd::start();
+        fake.answer(move |req| {
+            Some(match req {
+                Request::StorageReport => Response::StorageReport(None),
+                Request::StorageLog { .. } => Response::StorageLog(vec![]),
+                Request::StorageNow => {
+                    Response::StorageNow(held.load(Ordering::SeqCst).then_some(StorageNow {
+                        verb: StorageVerb::Clean,
+                        since_ms: 1,
+                        queue_id: Some(3),
+                        state: StorageRunState::Running { started_ms: 2 },
+                    }))
+                }
+                _ => return None,
+            })
+        });
+        let timing = super::Timing {
+            poll: Duration::from_secs(60),
+            busy: Duration::from_millis(20),
+            retry: Duration::from_secs(10),
+        };
+        let (_tx, mut rx) =
+            Source::spawn_with(fake.path().to_path_buf(), Box::new(|| None), timing);
+        let Event::Data(first) = next(&mut rx) else {
+            panic!("data first");
+        };
+        assert!(first.now.is_some());
+        let count = |want: fn(&Request) -> bool| fake.requests().iter().filter(|r| want(r)).count();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while count(|r| matches!(r, Request::StorageNow)) < 6 {
+            assert!(Instant::now() < deadline, "no busy polls");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(count(|r| matches!(r, Request::StorageReport)), 1);
+        assert_eq!(count(|r| matches!(r, Request::StorageLog { .. })), 1);
+
+        // The run ended: the full report is fetched once more.
+        on.store(false, Ordering::SeqCst);
+        let Event::Data(after) = next(&mut rx) else {
+            panic!("data after the run");
+        };
+        assert_eq!(after.now, None);
+        assert_eq!(count(|r| matches!(r, Request::StorageReport)), 2);
     }
 }

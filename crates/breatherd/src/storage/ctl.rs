@@ -11,6 +11,7 @@ use anyhow::Result;
 use breather_proto::storage::Report;
 use breather_proto::{StorageVerb, Zone};
 
+use super::now::Current;
 use super::{
     LAST_CLEAN_SETTING, LAST_DAILY_SETTING, LocalTime, StorageTrigger, auto_enabled, local_time,
     reviewed, spawn_run,
@@ -153,6 +154,24 @@ impl Storage {
         }
         self.start(&mut inner, bin_dir, store, now_ms, local_time(now_ms), verb)
             .map_err(|e| format!("{e:#}"))
+    }
+
+    /// The run queued or running now; `None` when the slot is free.
+    pub fn current(&self, now_ms: i64) -> Option<Current> {
+        let mut inner = self.lock();
+        reap(&mut inner);
+        if !inner.busy(now_ms) {
+            return None;
+        }
+        let t = &inner.trigger;
+        Some(Current {
+            verb: t.running.clone()?,
+            since_ms: t.running_since_ms?,
+            pid: inner
+                .child
+                .as_ref()
+                .and_then(|c| i32::try_from(c.id()).ok()),
+        })
     }
 
     /// `StorageWrite`: the run's report frees the slot, unless breatherd still holds its live child
@@ -441,6 +460,23 @@ mod tests {
             Ok(Some(StorageVerb::Clean))
         ));
         assert!(eventually(|| spawned(&r)));
+    }
+
+    #[test]
+    fn current_names_the_spawned_child_until_it_exits() {
+        let r = rig("sleep 1");
+        assert_eq!(r.storage.current(now_ms()), None);
+        let now = now_ms();
+        let verb = StorageVerb::Act {
+            path: "/w".into(),
+            action: breather_proto::storage::Action::Lighten,
+        };
+        r.storage.request(&r.store, now, &verb).unwrap();
+        let cur = r.storage.current(now + 1).expect("a run");
+        assert_eq!(cur.verb, verb);
+        assert_eq!(cur.since_ms, now);
+        assert!(cur.pid.is_some_and(alive), "{cur:?}");
+        assert!(eventually(|| r.storage.current(now_ms()).is_none()));
     }
 
     #[test]

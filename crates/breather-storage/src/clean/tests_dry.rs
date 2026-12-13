@@ -79,3 +79,80 @@ fn lighten_lists_only_worktrees_with_something_to_remove() {
     );
     assert!(!heavy.join("node_modules").exists());
 }
+
+#[test]
+fn recheck_reads_no_unchanged_desktop_record() {
+    let lab = lab();
+    let worktrees = [lab.done("one"), lab.done("two"), lab.done("three")];
+    let env = lab.env();
+    let org = env.sessions.desktop_sessions.join("acct/org");
+    std::fs::create_dir_all(&org).unwrap();
+    for (i, wt) in worktrees.iter().enumerate() {
+        let v = serde_json::json!({
+            "sessionId": format!("local_{i}"),
+            "cwd": wt,
+            "isArchived": true,
+            "lastActivityAt": 1_700_000_000_000i64,
+        });
+        std::fs::write(org.join(format!("local_{i}.json")), v.to_string()).unwrap();
+    }
+
+    let scanned = scan(&env);
+    assert_eq!(env.desktop_memo.reads(), 3);
+    let r = clean_after(&env, &scanned, true);
+
+    for wt in &worktrees {
+        assert_eq!(row(&r, wt).outcome, Some(Outcome::WouldRemove));
+    }
+    // Each re-check reads only its own worktree's record again, never the others.
+    assert_eq!(env.desktop_memo.reads(), 3 + worktrees.len());
+}
+
+/// A Desktop record for `wt`, padded so archived and resumed versions are the same size.
+fn desktop_record(wt: &Path, archived: bool, at_ms: i64) -> String {
+    let flag = if archived { "true " } else { "false" };
+    format!(
+        "{{\"sessionId\":\"local_r\",\"cwd\":{},\"isArchived\":{flag},\"lastActivityAt\":{at_ms}}}",
+        serde_json::to_string(wt).unwrap()
+    )
+}
+
+#[test]
+fn a_session_resumed_after_the_scan_blocks_the_delete() {
+    let lab = lab();
+    let done = lab.done("done");
+    let env = lab.env();
+    let org = env.sessions.desktop_sessions.join("acct/org");
+    std::fs::create_dir_all(&org).unwrap();
+    let file = org.join("local_r.json");
+    std::fs::write(&file, desktop_record(&done, true, 1_700_000_000_000)).unwrap();
+    let scanned = scan(&env);
+    assert_eq!(
+        row(&scanned, &done).verdict,
+        crate::verdict::Verdict::Delete
+    );
+
+    // Resumed: same size, and its mtime put back (a restore or `touch -r`).
+    let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let resumed = desktop_record(&done, false, crate::facts::now_ms());
+    assert_eq!(
+        resumed.len(),
+        std::fs::metadata(&file).unwrap().len() as usize
+    );
+    std::fs::write(&file, resumed).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+
+    let r = clean_after(&env, &scanned, false);
+
+    assert!(done.exists(), "removed a worktree with a live session");
+    assert!(
+        matches!(row(&r, &done).outcome, Some(Outcome::Refused { .. })),
+        "{:?}",
+        row(&r, &done).outcome
+    );
+}

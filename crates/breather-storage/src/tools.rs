@@ -24,10 +24,12 @@ pub enum Tool {
     Lsof,
     Taskpolicy,
     Tar,
+    Uv,
+    Pgrep,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 9] = [
+    pub const ALL: [Tool; 11] = [
         Tool::Git,
         Tool::Pnpm,
         Tool::Npm,
@@ -37,6 +39,8 @@ impl Tool {
         Tool::Lsof,
         Tool::Taskpolicy,
         Tool::Tar,
+        Tool::Uv,
+        Tool::Pgrep,
     ];
 
     pub fn name(self) -> &'static str {
@@ -50,6 +54,8 @@ impl Tool {
             Tool::Lsof => "lsof",
             Tool::Taskpolicy => "taskpolicy",
             Tool::Tar => "tar",
+            Tool::Uv => "uv",
+            Tool::Pgrep => "pgrep",
         }
     }
 }
@@ -80,6 +86,8 @@ pub struct Tools {
     pub lsof: Option<PathBuf>,
     pub taskpolicy: Option<PathBuf>,
     pub tar: Option<PathBuf>,
+    pub uv: Option<PathBuf>,
+    pub pgrep: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -130,6 +138,8 @@ impl Tools {
             lsof: find(Tool::Lsof),
             taskpolicy: find(Tool::Taskpolicy),
             tar: find(Tool::Tar),
+            uv: find(Tool::Uv),
+            pgrep: find(Tool::Pgrep),
         }
     }
 
@@ -144,6 +154,8 @@ impl Tools {
             Tool::Lsof => self.lsof.as_deref(),
             Tool::Taskpolicy => self.taskpolicy.as_deref(),
             Tool::Tar => self.tar.as_deref(),
+            Tool::Uv => self.uv.as_deref(),
+            Tool::Pgrep => self.pgrep.as_deref(),
         }
     }
 

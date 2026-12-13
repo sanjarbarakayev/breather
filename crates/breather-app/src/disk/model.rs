@@ -4,7 +4,9 @@ use breather_proto::storage::{
     Category, CategoryKind, Outcome, Reason, Report, ReportSummary, RunKind, Skip, StepKind,
     Verdict, WorktreeRow,
 };
+use breather_proto::{StorageNow, StorageVerb};
 
+use super::inflight::state_text;
 use crate::format::{size, when};
 use crate::module::Tone;
 use crate::strings::{self, fill};
@@ -54,7 +56,7 @@ pub fn parse_key(key: &str) -> RowId {
     }
 }
 
-const CACHE_ORDER: [CategoryKind; 7] = [
+const CACHE_ORDER: [CategoryKind; 10] = [
     CategoryKind::Worktrees,
     CategoryKind::PnpmStore,
     CategoryKind::BuildOutput,
@@ -62,6 +64,9 @@ const CACHE_ORDER: [CategoryKind; 7] = [
     CategoryKind::NpmCache,
     CategoryKind::DerivedData,
     CategoryKind::LibraryCaches,
+    CategoryKind::UvCache,
+    CategoryKind::PlaywrightBrowsers,
+    CategoryKind::StremioCache,
 ];
 
 fn cache_slug(kind: CategoryKind) -> &'static str {
@@ -73,6 +78,9 @@ fn cache_slug(kind: CategoryKind) -> &'static str {
         CategoryKind::DerivedData => "derived",
         CategoryKind::LibraryCaches => "library",
         CategoryKind::BuildOutput => "build",
+        CategoryKind::UvCache => "uv",
+        CategoryKind::PlaywrightBrowsers => "playwright",
+        CategoryKind::StremioCache => "stremio",
     }
 }
 
@@ -90,6 +98,9 @@ pub fn cache_name(kind: CategoryKind) -> &'static str {
         CategoryKind::DerivedData => strings::CAT_DERIVED,
         CategoryKind::LibraryCaches => strings::CAT_LIBRARY,
         CategoryKind::BuildOutput => strings::CAT_BUILD,
+        CategoryKind::UvCache => strings::CAT_UV,
+        CategoryKind::PlaywrightBrowsers => strings::CAT_PLAYWRIGHT,
+        CategoryKind::StremioCache => strings::CAT_STREMIO,
     }
 }
 
@@ -101,6 +112,9 @@ fn step_cache(kind: StepKind) -> Option<CategoryKind> {
         StepKind::BuildCaches => Some(CategoryKind::BuildOutput),
         StepKind::Docker => Some(CategoryKind::Docker),
         StepKind::DerivedData => Some(CategoryKind::DerivedData),
+        StepKind::UvCachePrune => Some(CategoryKind::UvCache),
+        StepKind::PlaywrightBrowsers => Some(CategoryKind::PlaywrightBrowsers),
+        StepKind::StremioCache => Some(CategoryKind::StremioCache),
         _ => None,
     }
 }
@@ -155,6 +169,8 @@ pub struct DiskModel {
     auto: Option<bool>,
     /// The user has reviewed a dry run; `None` (unknown) counts as not yet.
     reviewed: Option<bool>,
+    /// The storage run breatherd has queued or running.
+    now: Option<StorageNow>,
 }
 
 /// Is `r` still waiting on the user at `now_ms`?
@@ -351,6 +367,7 @@ impl DiskModel {
             has_data: report.is_some() || !log.is_empty(),
             auto: None,
             reviewed: None,
+            now: None,
         }
     }
 
@@ -360,6 +377,22 @@ impl DiskModel {
 
     pub fn with_reviewed(self, reviewed: Option<bool>) -> DiskModel {
         DiskModel { reviewed, ..self }
+    }
+
+    pub fn with_now(self, now: Option<StorageNow>) -> DiskModel {
+        DiskModel { now, ..self }
+    }
+
+    /// Any storage run queued or running: the overview shows it, act included.
+    pub fn running(&self) -> Option<&StorageNow> {
+        self.now.as_ref()
+    }
+
+    /// The on-click run of the worktree at `path`, queued or running.
+    pub fn running_for(&self, path: &str) -> Option<&StorageNow> {
+        self.now
+            .as_ref()
+            .filter(|n| matches!(&n.verb, StorageVerb::Act { path: p, .. } if p == path))
     }
 
     /// Only a known yes: until then the clean button runs a dry run.
@@ -536,7 +569,9 @@ impl DiskModel {
 
     fn item_row(&self, r: &WorktreeRow) -> Row {
         let mut sub = name_of(&r.repo);
-        if let Some(days) = self.days_untouched(r) {
+        if let Some(now) = self.running_for(&r.path) {
+            sub = state_text(now);
+        } else if let Some(days) = self.days_untouched(r) {
             sub = format!("{sub}, {} {}", strings::days(days), strings::UNTOUCHED);
         }
         Row {

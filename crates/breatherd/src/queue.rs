@@ -55,6 +55,8 @@ struct Slot {
     dirs: Vec<String>,
     /// A reservation nothing took in time: still attachable, but its memory is no longer held.
     lapsed: bool,
+    /// The pid of the client that enqueued it (`breather run`).
+    client_pid: Option<i32>,
 }
 
 impl Slot {
@@ -130,8 +132,23 @@ impl Queue {
             reserve: false,
             dirs: Vec::new(),
             lapsed: false,
+            client_pid: None,
         });
         id
+    }
+
+    pub fn set_client(&mut self, id: u64, pid: i32) {
+        if let Some(s) = self.slot_mut(id) {
+            s.client_pid = Some(pid);
+        }
+    }
+
+    /// The entry a client process enqueued.
+    pub fn by_client(&self, pid: i32) -> Option<u64> {
+        self.slots
+            .iter()
+            .find(|s| s.client_pid == Some(pid))
+            .map(|s| s.entry.id)
     }
 
     /// Marks an entry as a reservation: no client reports its child, the scanner attaches one.

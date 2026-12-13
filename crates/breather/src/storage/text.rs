@@ -34,6 +34,9 @@ fn step_name(kind: StepKind) -> &'static str {
         StepKind::BuildCaches => "build caches",
         StepKind::Docker => "docker",
         StepKind::DerivedData => "Xcode DerivedData",
+        StepKind::UvCachePrune => "uv cache prune",
+        StepKind::PlaywrightBrowsers => "unused Playwright browsers",
+        StepKind::StremioCache => "Stremio cache",
         StepKind::Lighten => "lighten",
         StepKind::Delete => "delete",
         StepKind::Keep => "keep",
@@ -50,6 +53,8 @@ fn skip_text(skip: &Skip) -> String {
         Skip::DryRun => "dry run".into(),
         Skip::NotAWorktree => "not a worktree".into(),
         Skip::SnoozesUnreadable => "snoozes.json is unreadable, repair it".into(),
+        Skip::AppRunning { app } => format!("{app} is running"),
+        Skip::PlaywrightLinksUnreadable => "Playwright's .links could not be read".into(),
     }
 }
 
@@ -249,6 +254,9 @@ fn category_name(c: &Category) -> String {
         CategoryKind::DerivedData => "Xcode DerivedData",
         CategoryKind::LibraryCaches => "Library/Caches",
         CategoryKind::BuildOutput => "build output",
+        CategoryKind::UvCache => "uv cache",
+        CategoryKind::PlaywrightBrowsers => "Playwright browsers",
+        CategoryKind::StremioCache => "Stremio cache",
     };
     match &c.label {
         Some(label) => format!("{name} {label}"),

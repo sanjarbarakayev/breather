@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use breather_proto::storage::{Action, RunKind, Verdict};
-use breather_proto::{Request, Response, StorageVerb};
+use breather_proto::{Request, Response, StorageNow, StorageRunState, StorageVerb};
 use gpui_kit::{
     AppContext, TestAppContext, Window, WindowHandle,
     base::{Root, test_support},
@@ -34,6 +34,8 @@ struct Held {
     kind: RunKind,
     rows: Option<Vec<breather_proto::storage::WorktreeRow>>,
     reviewed: bool,
+    /// The storage run breatherd has queued or running.
+    now: Option<StorageNow>,
 }
 
 impl Rig {
@@ -49,6 +51,7 @@ impl Rig {
             kind: RunKind::Scan,
             rows: Some(rows),
             reviewed: false,
+            now: None,
         })
     }
 
@@ -67,6 +70,7 @@ impl Rig {
                 row("old-done", Verdict::Delete, GB),
             ]),
             reviewed: false,
+            now: None,
         }
     }
 
@@ -94,6 +98,8 @@ impl Rig {
                     Some(e) => Response::Error(e),
                     None => Response::Done("storage run started".into()),
                 },
+                Request::StorageNow => Response::StorageNow(held.now.clone()),
+                Request::StorageStop => Response::Done("stopped".into()),
                 _ => return None,
             })
         });
@@ -333,6 +339,7 @@ fn a_dry_run_shows_what_a_clean_would_remove(cx: &mut TestAppContext) {
         kind: RunKind::DryRun,
         rows: Some(vec![gone]),
         reviewed: false,
+        now: None,
     });
     let app = open(cx, &rig);
     rig.wait(cx, |cx| app.shows(cx, strings::WOULD_REMOVE_TITLE));
@@ -374,4 +381,119 @@ fn a_hidden_item_is_picked_from_the_more_page_and_the_list_folds_again(cx: &mut 
     app.click(cx, "row-more");
     assert!(!app.has_id(cx, &fifth_row), "folded again");
     assert!(app.shows(cx, "+2 more"));
+}
+
+fn in_flight(verb: StorageVerb, state: StorageRunState) -> Option<StorageNow> {
+    Some(StorageNow {
+        verb,
+        since_ms: NOW - 1_000,
+        queue_id: Some(7),
+        state,
+    })
+}
+
+#[gpui_kit::test]
+fn an_act_in_flight_shows_on_its_row_and_page_and_can_be_cancelled(cx: &mut TestAppContext) {
+    let rig = Rig::holding(Held {
+        now: in_flight(
+            act(Action::Delete),
+            StorageRunState::Queued {
+                position: 2,
+                eta_ms: Some(300_000),
+            },
+        ),
+        ..Rig::held()
+    });
+    let app = open(cx, &rig);
+    rig.wait(cx, |cx| app.shows(cx, "#2 in the queue, ~5 min"));
+    let row = format!("row-wt:{ITEM}");
+    app.click(cx, row);
+    assert!(app.shows(cx, "#2 in the queue, ~5 min"));
+    assert!(
+        !app.has_id(cx, "disk-delete"),
+        "no second action while one waits"
+    );
+
+    app.click(cx, "disk-run-stop");
+    rig.wait(cx, |_| rig.fake.requests().contains(&Request::StorageStop));
+    rig.wait(cx, |cx| app.shows(cx, strings::RUN_STOPPED));
+    // breatherd picks the run itself: an id seen before a restart is never sent.
+    assert!(
+        !rig.fake
+            .requests()
+            .iter()
+            .any(|r| matches!(r, Request::Stop { .. }))
+    );
+}
+
+#[gpui_kit::test]
+fn a_running_delete_says_it_writes_the_archive(cx: &mut TestAppContext) {
+    let rig = Rig::holding(Held {
+        now: in_flight(
+            act(Action::Delete),
+            StorageRunState::Running { started_ms: NOW },
+        ),
+        ..Rig::held()
+    });
+    let app = open(cx, &rig);
+    let row = format!("row-wt:{ITEM}");
+    rig.wait(cx, |cx| app.has_id(cx, &row));
+    app.click(cx, row);
+    rig.wait(cx, |cx| app.shows(cx, strings::RUN_ARCHIVING));
+    assert!(app.shows(cx, strings::STOP));
+}
+
+#[gpui_kit::test]
+fn a_clean_in_flight_shows_on_the_overview(cx: &mut TestAppContext) {
+    let rig = Rig::holding(Held {
+        now: in_flight(
+            StorageVerb::Clean,
+            StorageRunState::Running { started_ms: NOW },
+        ),
+        ..Rig::held()
+    });
+    let app = open(cx, &rig);
+    rig.wait(cx, |cx| app.shows(cx, "Cleanup: running"));
+    assert!(app.has_id(cx, "disk-run-stop"));
+}
+
+#[gpui_kit::test]
+fn the_busy_toast_names_the_run_in_the_way(cx: &mut TestAppContext) {
+    let rig = Rig::holding(Held {
+        now: in_flight(
+            StorageVerb::Scan,
+            StorageRunState::Queued {
+                position: 1,
+                eta_ms: None,
+            },
+        ),
+        ..Rig::held()
+    });
+    *rig.run_error.lock().expect("lock") =
+        Some("a storage run is already queued or running".into());
+    let app = open(cx, &rig);
+    rig.wait(cx, |cx| app.shows(cx, "Scan: #1 in the queue"));
+    app.click(cx, "disk-clean-now");
+    rig.wait(cx, |cx| {
+        app.shows(cx, "Waiting for scan to finish: #1 in the queue")
+    });
+}
+
+#[gpui_kit::test]
+fn an_act_in_flight_also_shows_on_the_overview(cx: &mut TestAppContext) {
+    let rig = Rig::holding(Held {
+        now: in_flight(
+            act(Action::Delete),
+            StorageRunState::Queued {
+                position: 2,
+                eta_ms: Some(300_000),
+            },
+        ),
+        ..Rig::held()
+    });
+    let app = open(cx, &rig);
+    rig.wait(cx, |cx| {
+        app.shows(cx, "Deleting sad-fermat: #2 in the queue, ~5 min")
+    });
+    assert!(app.has_id(cx, "disk-run-stop"));
 }

@@ -4,7 +4,9 @@ use breather_proto::storage::{
     Action, Kind, Outcome, Reason, Report, ReportSummary, RunKind, Skip, StepKind, StepResult,
     Verdict, WorktreeRow,
 };
-use breather_proto::{Request, Response, StorageVerb, read_frame, write_frame};
+use breather_proto::{
+    Request, Response, StorageNow, StorageRunState, StorageVerb, read_frame, write_frame,
+};
 use serde::{Serialize, de::DeserializeOwned};
 
 fn roundtrip<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(value: T) {
@@ -57,6 +59,8 @@ fn storage_requests_round_trip() {
         Request::StorageReviewed {
             reviewed: Some(true),
         },
+        Request::StorageNow,
+        Request::StorageStop,
         Request::StorageRun {
             verb: StorageVerb::Act {
                 path: "/w".into(),
@@ -76,6 +80,31 @@ fn storage_responses_round_trip() {
         Response::StorageReviewed { reviewed: true },
         Response::StorageReport(Some(report())),
         Response::StorageLog(vec![ReportSummary::of(&report()); 2]),
+        Response::StorageNow(None),
+        Response::StorageNow(Some(StorageNow {
+            verb: StorageVerb::Act {
+                path: "/w".into(),
+                action: Action::Delete,
+            },
+            since_ms: 5,
+            queue_id: Some(7),
+            state: StorageRunState::Queued {
+                position: 2,
+                eta_ms: Some(300_000),
+            },
+        })),
+        Response::StorageNow(Some(StorageNow {
+            verb: StorageVerb::Clean,
+            since_ms: 5,
+            queue_id: None,
+            state: StorageRunState::Starting,
+        })),
+        Response::StorageNow(Some(StorageNow {
+            verb: StorageVerb::Scan,
+            since_ms: 5,
+            queue_id: Some(8),
+            state: StorageRunState::Running { started_ms: 9 },
+        })),
     ] {
         roundtrip(resp);
     }

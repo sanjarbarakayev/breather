@@ -21,7 +21,7 @@ struct Set {
     sel: u32,
     tip_bg: u32,
     series: [u32; 2],
-    cats: [u32; 7],
+    cats: [u32; 10],
     good: u32,
     warning: u32,
     critical: u32,
@@ -40,9 +40,10 @@ const DARK: Set = Set {
     sel: 0x262b33,
     tip_bg: 0x20242a,
     series: [0x779fdc, 0xcc9050],
-    // The Disk prototype's five category hues, then two more at the same lightness.
+    // The Disk prototype's five category hues, then five more at the same lightness.
     cats: [
-        0x779fdc, 0xcc9050, 0x8f86c9, 0x5fa3a0, 0xb07aa1, 0x9aa25a, 0x8a9099,
+        0x779fdc, 0xcc9050, 0x8f86c9, 0x5fa3a0, 0xb07aa1, 0x9aa25a, 0x8a9099, 0xc0806c, 0x62a7c9,
+        0xa89a72,
     ],
     // The prototype shows no green zone; a green stepped to the same calm lightness.
     good: 0x7bb38a,
@@ -64,7 +65,8 @@ const LIGHT: Set = Set {
     tip_bg: 0xffffff,
     series: [0x4a78c2, 0xb8742f],
     cats: [
-        0x4a78c2, 0xb8742f, 0x6f66a8, 0x3f8582, 0x925c84, 0x737a35, 0x7a808a,
+        0x4a78c2, 0xb8742f, 0x6f66a8, 0x3f8582, 0x925c84, 0x737a35, 0x7a808a, 0xa65f49, 0x3a86ad,
+        0x83765a,
     ],
     good: 0x3f8a55,
     warning: 0xb8901f,
@@ -99,7 +101,7 @@ pub struct Colors {
     /// Categorical slots in fixed order: the first series of every chart is slot 1.
     pub series: [Hsla; 2],
     /// Disk categories, one fixed slot per kind (`disk::model::cache_slot`).
-    pub cats: [Hsla; 7],
+    pub cats: [Hsla; 10],
     pub good: Hsla,
     pub warning: Hsla,
     pub critical: Hsla,

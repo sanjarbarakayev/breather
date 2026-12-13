@@ -9,6 +9,7 @@ use gpui_kit::{
 };
 
 use super::facts::{self, Fact};
+use super::inflight;
 use super::model::{
     Cache, DiskModel, HistoryLine, RowId, TOP_DECIDE, cache_name, cache_slot, freed_text, key,
     parse_key, repo_name, worktree_name,
@@ -117,10 +118,14 @@ fn overview(disk: &Disk, state: &DiskState, cx: &App) -> AnyElement {
             move |cx| no.confirm_clean_no(cx),
         )
     });
+    let running = model
+        .running()
+        .map(|now| run_bar(disk, inflight::overview_text(now), now, &c));
     let page = div()
         .flex()
         .flex_col()
         .child(header)
+        .children(running.map(|bar| div().mt_3().flex().child(bar)))
         .children(confirm.map(|bar| div().mt_3().flex().child(bar)));
     if !model.has_data() {
         return page
@@ -424,6 +429,25 @@ fn confirm_bar(
         .into_any_element()
 }
 
+/// The run breatherd holds now, with a button that stops it once it has a queue id.
+fn run_bar(disk: &Disk, text: String, now: &breather_proto::StorageNow, c: &Colors) -> AnyElement {
+    let stop = disk.clone();
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(theme::text(text, c.text))
+        .children(now.queue_id.map(|_| {
+            theme::quiet_button(
+                "disk-run-stop",
+                inflight::stop_label(now),
+                c.critical,
+                move |_, _, cx| stop.stop_run(cx),
+            )
+        }))
+        .into_any_element()
+}
+
 fn actions(disk: &Disk, path: &str, c: &Colors) -> AnyElement {
     let (del, light, keep) = (disk.clone(), disk.clone(), disk.clone());
     let (p1, p2, p3) = (path.to_string(), path.to_string(), path.to_string());
@@ -496,7 +520,15 @@ fn item(disk: &Disk, state: &DiskState, r: &WorktreeRow, cx: &App) -> AnyElement
                 .child(theme::text(worktree_name(r), c.text)),
         )
         .child(reason)
-        .child(actions(disk, &r.path, &c))
+        .child(match model.running_for(&r.path) {
+            // One run at a time: its state and stop replace the actions.
+            Some(now) => div()
+                .mt(px(18.0))
+                .flex()
+                .child(run_bar(disk, inflight::state_text(now), now, &c))
+                .into_any_element(),
+            None => actions(disk, &r.path, &c),
+        })
         .children(confirm.map(|bar| div().mt_3().flex().child(bar)))
         .child(
             div()

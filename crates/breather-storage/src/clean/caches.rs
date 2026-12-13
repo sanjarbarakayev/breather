@@ -99,8 +99,9 @@ pub(super) fn docker(run: &mut Run) {
     });
 }
 
-/// Removes `found`, stopping once disk free is above the stop line; on a dry run lists them.
-fn remove_all(run: &mut Run, kind: StepKind, found: Vec<PathBuf>) {
+/// Removes `found` (folders or files), stopping once disk free is above the stop
+/// line; on a dry run lists them.
+pub(super) fn remove_all(run: &mut Run, kind: StepKind, found: Vec<PathBuf>) {
     let paths = |v: &[PathBuf]| -> Vec<String> {
         v.iter().map(|p| p.to_string_lossy().into_owned()).collect()
     };
@@ -121,7 +122,12 @@ fn remove_all(run: &mut Run, kind: StepKind, found: Vec<PathBuf>) {
         if run.enough() {
             break;
         }
-        match fs::remove_dir_all(&dir) {
+        let gone = if is_real_dir(&dir) {
+            fs::remove_dir_all(&dir)
+        } else {
+            fs::remove_file(&dir)
+        };
+        match gone {
             Ok(()) => removed.push(dir),
             Err(e) => errors.push(format!("{}: {e}", dir.display())),
         }
@@ -135,17 +141,17 @@ fn remove_all(run: &mut Run, kind: StepKind, found: Vec<PathBuf>) {
     });
 }
 
-fn is_real_dir(p: &Path) -> bool {
+pub(super) fn is_real_dir(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
 }
 
 /// Newest mtime known and older than 14 days; an unreadable folder counts as touched.
-fn untouched(dir: &Path, now: i64, newest: fn(&Path) -> Option<i64>) -> bool {
+pub(super) fn untouched(dir: &Path, now: i64, newest: fn(&Path) -> Option<i64>) -> bool {
     newest(dir).is_some_and(|t| now - t > UNTOUCHED_MS)
 }
 
 /// Newest file inside, or the folder's own mtime when it is empty.
-fn deep_newest(dir: &Path) -> Option<i64> {
+pub(super) fn deep_newest(dir: &Path) -> Option<i64> {
     match newest_mtime_ms(dir, Some(&BTreeSet::new()), MTIME_WALK_LIMIT) {
         Ok(Some(t)) => Some(t),
         Ok(None) => mtime_ms(dir),
@@ -163,7 +169,7 @@ fn shallow_newest(dir: &Path) -> Option<i64> {
     Some(newest)
 }
 
-fn mtime_ms(p: &Path) -> Option<i64> {
+pub(super) fn mtime_ms(p: &Path) -> Option<i64> {
     let t = fs::symlink_metadata(p).ok()?.modified().ok()?;
     Some(t.duration_since(UNIX_EPOCH).ok()?.as_millis() as i64)
 }

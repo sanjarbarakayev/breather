@@ -125,8 +125,9 @@ written, nothing is deleted. Breather never runs `git worktree prune`.
 
 A real clean, by hand or automatic, is refused until you have read a dry run and confirmed it with
 `breather storage reviewed`. Automatic cleanup is also off until you turn it on. When on, it runs daily at 13:00 and whenever free disk
-drops below 30 GB. Merged worktrees go on every run. Caches (`pnpm store prune`, the npm cache, Docker
-build cache and dangling images, Xcode DerivedData) are cleared only while free disk is under 40 GB.
+drops below 30 GB. Merged worktrees go on every run. Caches (`pnpm store prune`, the npm and uv caches, Docker
+build cache and dangling images, Xcode DerivedData, Playwright browser versions no project uses) are
+cleared only while free disk is under 40 GB.
 
 ```sh
 breather storage                  # the last report

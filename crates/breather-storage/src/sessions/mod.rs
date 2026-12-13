@@ -1,5 +1,6 @@
 //! Which Claude sessions used a worktree.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
@@ -14,6 +15,8 @@ mod cache;
 mod tests;
 #[cfg(test)]
 mod tests_cache;
+#[cfg(test)]
+mod tests_memo;
 mod transcript;
 
 use cache::Cache;
@@ -75,8 +78,10 @@ const DAY_MS: i64 = 86_400_000;
 const MAX_JSON_FILE: u64 = 4 * 1024 * 1024;
 const RETRY_DELAY: Duration = Duration::from_millis(100);
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Desktop {
+    /// The record file, so a re-check can read it again.
+    file: PathBuf,
     id: String,
     paths: Vec<PathBuf>,
     title: Option<String>,
@@ -84,6 +89,39 @@ struct Desktop {
     last_activity_ms: Option<i64>,
     cli_ids: Vec<String>,
     pr_urls: Vec<String>,
+}
+
+/// Size, mtime ns, inode and ctime ns: ctime cannot be set back from user space,
+/// so a rewrite that restores size and mtime still shows.
+type MemoStamp = (u64, u64, u64, i64);
+
+/// A parsed record and the stamp it was read at.
+type Stamped = (MemoStamp, Desktop);
+
+fn memo_stamp(meta: &fs::Metadata) -> Option<MemoStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let (size, mtime_ns) = cache::stamp(meta)?;
+    let ctime_ns = meta
+        .ctime()
+        .checked_mul(1_000_000_000)?
+        .checked_add(meta.ctime_nsec())?;
+    Some((size, mtime_ns, meta.ino(), ctime_ns))
+}
+
+/// Desktop records parsed during one run, by path, with the (size, mtime) they
+/// were read at: a re-check reads only records that changed since. Unreadable
+/// files are never kept, so they are tried (and marked) on every load.
+#[derive(Debug, Default)]
+pub struct DesktopMemo {
+    files: RefCell<BTreeMap<PathBuf, Stamped>>,
+    reads: Cell<usize>,
+}
+
+impl DesktopMemo {
+    /// Desktop records read and parsed from disk so far.
+    pub fn reads(&self) -> usize {
+        self.reads.get()
+    }
 }
 
 /// A `~/.claude/sessions/<pid>.json` whose pid was alive at load time.
@@ -143,15 +181,72 @@ impl SessionIndex {
         )
     }
 
+    /// `load` reusing the Desktop records `memo` holds from earlier in this run.
+    pub fn load_in(roots: &SessionRoots, memo: &DesktopMemo) -> SessionIndex {
+        SessionIndex::load_memo(
+            roots,
+            &Probe {
+                now_ms: crate::facts::now_ms(),
+                pid_alive: &pid_alive,
+            },
+            memo,
+        )
+    }
+
     pub fn load_with(roots: &SessionRoots, probe: &Probe) -> SessionIndex {
+        SessionIndex::load_memo(roots, probe, &DesktopMemo::default())
+    }
+
+    pub fn load_memo(roots: &SessionRoots, probe: &Probe, memo: &DesktopMemo) -> SessionIndex {
         let mut index = SessionIndex {
             now_ms: probe.now_ms,
             ..SessionIndex::default()
         };
-        index.load_desktop(&roots.desktop_sessions);
+        index.load_desktop(&roots.desktop_sessions, memo);
         index.load_transcripts(&roots.projects, roots.cache.as_deref());
         index.load_live(&roots.live_sessions, probe.pid_alive);
         index.load_registry(&roots.registry);
+        index
+    }
+
+    /// `load_memo`, then the Desktop records tied to `worktree` read again from
+    /// disk: a re-check before removal never trusts the memo for them.
+    pub fn load_fresh_for(
+        roots: &SessionRoots,
+        probe: &Probe,
+        memo: &DesktopMemo,
+        worktree: &Path,
+    ) -> SessionIndex {
+        let mut index = SessionIndex::load_memo(roots, probe, memo);
+        let tied: BTreeSet<String> = index
+            .sessions_for(worktree)
+            .into_iter()
+            .filter(|r| r.desktop)
+            .map(|r| r.id)
+            .collect();
+        let files: Vec<PathBuf> = index
+            .desktop
+            .iter()
+            .filter(|d| tied.contains(&d.id))
+            .map(|d| d.file.clone())
+            .collect();
+        for file in files {
+            memo.files.borrow_mut().remove(&file);
+            index.desktop.retain(|d| d.file != file);
+            let stamp = fs::File::open(&file)
+                .and_then(|f| f.metadata())
+                .ok()
+                .and_then(|m| memo_stamp(&m));
+            match read_desktop(&file, memo) {
+                Some(d) => {
+                    if let Some(st) = stamp {
+                        memo.files.borrow_mut().insert(file, (st, d.clone()));
+                    }
+                    index.desktop.push(d);
+                }
+                None => index.mark(StoreKind::Desktop, file, None),
+            }
+        }
         index
     }
 
@@ -319,7 +414,11 @@ impl SessionIndex {
         })
     }
 
-    fn load_desktop(&mut self, root: &Path) {
+    /// Every record is opened (so an unreadable one is marked as before), but read
+    /// only when the memo has no result for its current size and mtime.
+    fn load_desktop(&mut self, root: &Path, memo: &DesktopMemo) {
+        let mut old = memo.files.take();
+        let mut fresh = BTreeMap::new();
         for account in self.subdirs(root) {
             for org in self.subdirs(&account) {
                 for path in self.files(&org) {
@@ -327,13 +426,27 @@ impl SessionIndex {
                     if !(name.starts_with("local_") && name.ends_with(".json")) {
                         continue;
                     }
-                    match read_json(&path).as_ref().and_then(desktop_record) {
-                        Some(d) => self.desktop.push(d),
-                        None => self.mark(StoreKind::Desktop, path, None),
+                    let stamp = fs::File::open(&path)
+                        .and_then(|f| f.metadata())
+                        .ok()
+                        .and_then(|m| memo_stamp(&m));
+                    let hit = old
+                        .remove(&path)
+                        .filter(|(st, _)| Some(*st) == stamp)
+                        .map(|(_, d)| d);
+                    let record = hit.or_else(|| read_desktop(&path, memo));
+                    match (record, stamp) {
+                        (Some(d), Some(st)) => {
+                            fresh.insert(path, (st, d.clone()));
+                            self.desktop.push(d);
+                        }
+                        (Some(d), None) => self.desktop.push(d),
+                        (None, _) => self.mark(StoreKind::Desktop, path, None),
                     }
                 }
             }
         }
+        memo.files.replace(fresh);
     }
 
     /// Every transcript is opened (so an unreadable one is marked as before), but
@@ -543,6 +656,13 @@ fn str_field(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
+fn read_desktop(path: &Path, memo: &DesktopMemo) -> Option<Desktop> {
+    memo.reads.set(memo.reads.get() + 1);
+    let mut d = read_json(path).as_ref().and_then(desktop_record)?;
+    d.file = path.to_path_buf();
+    Some(d)
+}
+
 /// Fields are read one by one so an unrelated key changing type does not drop the record.
 fn desktop_record(v: &Value) -> Option<Desktop> {
     let id = str_field(v, "sessionId")?;
@@ -569,6 +689,7 @@ fn desktop_record(v: &Value) -> Option<Desktop> {
     let mut seen = BTreeSet::new();
     pr_urls.retain(|u| seen.insert(u.clone()));
     Some(Desktop {
+        file: PathBuf::new(),
         id,
         paths,
         title: str_field(v, "title"),

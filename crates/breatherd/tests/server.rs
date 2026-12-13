@@ -375,6 +375,138 @@ fn storage_run_spawns_one_at_a_time() {
 }
 
 #[test]
+fn storage_now_names_the_spawned_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = fake_breather(&dir, "sleep 1");
+    let sock = sock_in(&dir);
+    let listener = bind(&sock).unwrap();
+    let store = Store::open(&dir.path().join("breatherd.db")).unwrap();
+    let storage = Storage::on(bin, dir.path().join("logs/storage.log"), &store);
+    let mut c = Ctx::new(
+        Arc::new(Hub::new(State::new())),
+        Arc::new(store),
+        Arc::new(HeavyRules::builtin()),
+        Duration::from_secs(10),
+    );
+    c.storage = storage;
+    let c = Arc::new(c);
+    thread::spawn(move || serve(listener, c));
+
+    assert_eq!(ask(&sock, &Request::StorageNow), Response::StorageNow(None));
+    let started = breatherd::hub::now_ms();
+    assert!(matches!(
+        ask(
+            &sock,
+            &Request::StorageRun {
+                verb: StorageVerb::Scan
+            }
+        ),
+        Response::Done(_)
+    ));
+    match ask(&sock, &Request::StorageNow) {
+        Response::StorageNow(Some(now)) => {
+            assert_eq!(now.verb, StorageVerb::Scan);
+            assert!(now.since_ms >= started);
+            // The fake breather never enqueues, so there is no queue entry to stop yet.
+            assert_eq!(now.queue_id, None);
+            assert_eq!(now.state, breather_proto::StorageRunState::Starting);
+        }
+        other => panic!("{other:?}"),
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while ask(&sock, &Request::StorageNow) != Response::StorageNow(None) {
+        assert!(std::time::Instant::now() < deadline, "run never ended");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn storage_ctx(dir: &tempfile::TempDir, breather_body: &str) -> (PathBuf, Arc<Ctx>) {
+    let bin = fake_breather(dir, breather_body);
+    let sock = sock_in(dir);
+    let listener = bind(&sock).unwrap();
+    let store = Store::open(&dir.path().join("breatherd.db")).unwrap();
+    let storage = Storage::on(bin, dir.path().join("logs/storage.log"), &store);
+    let mut c = Ctx::new(
+        Arc::new(Hub::new(State::new())),
+        Arc::new(store),
+        Arc::new(HeavyRules::builtin()),
+        Duration::from_secs(10),
+    );
+    c.storage = storage;
+    let c = Arc::new(c);
+    let served = Arc::clone(&c);
+    thread::spawn(move || serve(listener, served));
+    (sock, c)
+}
+
+fn waiting_job(c: &Ctx, kind: &str) -> u64 {
+    c.hub.lock().queue.enqueue(
+        breatherd::hub::now_ms(),
+        breatherd::queue::NewJob {
+            kind: kind.into(),
+            project: None,
+            command: format!("{kind} job"),
+            argv: vec![],
+            cwd: "/".into(),
+            session: None,
+            context: breather_proto::RunContext::Headless,
+            release: false,
+            cost: 1 << 40,
+            max_wait_ms: None,
+        },
+    )
+}
+
+#[test]
+fn storage_stop_after_a_restart_never_stops_another_job() {
+    let dir = tempfile::tempdir().unwrap();
+    // A fresh breatherd: no storage run, and an unrelated job got the id the app still holds.
+    let (sock, c) = storage_ctx(&dir, "sleep 1");
+    let other = waiting_job(&c, "build");
+    let resp = ask(&sock, &Request::StorageStop);
+    assert!(
+        matches!(&resp, Response::Error(m) if m.contains("no storage run")),
+        "{resp:?}"
+    );
+    assert!(
+        c.hub.lock().queue.entry(other).is_some(),
+        "another job was stopped"
+    );
+}
+
+#[test]
+fn storage_stop_takes_out_only_the_current_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sock, c) = storage_ctx(&dir, "sleep 3");
+    assert!(matches!(
+        ask(
+            &sock,
+            &Request::StorageRun {
+                verb: StorageVerb::Scan
+            }
+        ),
+        Response::Done(_)
+    ));
+    let pid = c
+        .storage
+        .current(breatherd::hub::now_ms())
+        .and_then(|cur| cur.pid)
+        .expect("a spawned child");
+    let other = waiting_job(&c, "build");
+    let ours = waiting_job(&c, "storage");
+    c.hub.lock().queue.set_client(ours, pid);
+
+    let resp = ask(&sock, &Request::StorageStop);
+    assert!(matches!(resp, Response::Done(_)), "{resp:?}");
+    let st = c.hub.lock();
+    assert!(
+        st.queue.entry(ours).is_none(),
+        "the storage run is still queued"
+    );
+    assert!(st.queue.entry(other).is_some(), "another job was stopped");
+}
+
+#[test]
 fn storage_write_rejects_impossible_times() {
     let dir = tempfile::tempdir().unwrap();
     let sock = start(&dir, false);

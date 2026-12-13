@@ -12,8 +12,9 @@ use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui_kit::{AnyElement, App, AppContext, Context, Entity, Subscription, Window};
 
+use super::inflight;
 use super::model::{DiskModel, RowId, key, parse_key};
-use super::source::{Data, Event, Reply, Source, SpaceFn, disk_space};
+use super::source::{Ask, Data, Event, Reply, Source, SpaceFn, disk_space};
 use super::views;
 use crate::machine::source::{Clock, RealClock};
 use crate::module::{Command, FolderEntry, FolderIcon, ListRow, Module, Tone};
@@ -28,7 +29,7 @@ pub const KEEP_MS: i64 = 30 * 86_400_000;
 const DISK_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="6" rx="7" ry="2.5"/><path d="M5 6v12c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5V6"/><path d="M5 12c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5"/></svg>"#;
 
 pub struct DiskState {
-    tx: Sender<StorageVerb>,
+    tx: Sender<Ask>,
     clock: Arc<dyn Clock>,
     data: Data,
     model: DiskModel,
@@ -43,7 +44,7 @@ pub struct DiskState {
 }
 
 impl DiskState {
-    fn new(tx: Sender<StorageVerb>, clock: Arc<dyn Clock>) -> DiskState {
+    fn new(tx: Sender<Ask>, clock: Arc<dyn Clock>) -> DiskState {
         let data = Data {
             report: None,
             log: Vec::new(),
@@ -51,11 +52,13 @@ impl DiskState {
             reviewed: None,
             space: None,
             connected: false,
+            now: None,
         };
         DiskState {
             model: DiskModel::new(data.report.as_ref(), &data.log, None, clock.now_ms())
                 .with_auto(data.auto)
-                .with_reviewed(data.reviewed),
+                .with_reviewed(data.reviewed)
+                .with_now(data.now.clone()),
             tx,
             clock,
             data,
@@ -106,7 +109,7 @@ impl DiskState {
     fn apply(&mut self, event: Event) -> Option<String> {
         match event {
             Event::Data(data) => {
-                self.data = data;
+                self.data = *data;
                 self.model = DiskModel::new(
                     self.data.report.as_ref(),
                     &self.data.log,
@@ -114,7 +117,8 @@ impl DiskState {
                     self.clock.now_ms(),
                 )
                 .with_auto(self.data.auto)
-                .with_reviewed(self.data.reviewed);
+                .with_reviewed(self.data.reviewed)
+                .with_now(self.data.now.clone());
                 self.changed = true;
                 // A yes is for the reviewed state it was asked in.
                 if !self.model.reviewed() {
@@ -129,7 +133,12 @@ impl DiskState {
             }
             Event::Reply(verb, reply) => Some(match reply {
                 Reply::Started => started_text(&verb).to_string(),
-                Reply::Busy => strings::RUN_BUSY.to_string(),
+                Reply::Busy => inflight::busy_text(self.model.running()),
+                Reply::Refused(msg) => fill(strings::REFUSED, "msg", msg),
+                Reply::Down => strings::BREATHERD_DOWN.to_string(),
+            }),
+            Event::Stopped(reply) => Some(match reply {
+                Reply::Started | Reply::Busy => strings::RUN_STOPPED.to_string(),
                 Reply::Refused(msg) => fill(strings::REFUSED, "msg", msg),
                 Reply::Down => strings::BREATHERD_DOWN.to_string(),
             }),
@@ -204,9 +213,18 @@ impl Disk {
     }
 
     fn send(&self, verb: StorageVerb, cx: &mut App) {
-        if self.state.borrow().tx.send(verb).is_err() {
+        self.ask(Ask::Run(verb), cx);
+    }
+
+    fn ask(&self, ask: Ask, cx: &mut App) {
+        if self.state.borrow().tx.send(ask).is_err() {
             self.show_toast(strings::BREATHERD_DOWN.to_string(), cx);
         }
+    }
+
+    /// Stops (or takes out of the queue) the storage run breatherd holds now.
+    pub fn stop_run(&self, cx: &mut App) {
+        self.ask(Ask::Stop, cx);
     }
 
     fn act(&self, path: &str, action: Action, cx: &mut App) {
@@ -311,7 +329,7 @@ impl DiskModule {
         Self::build(tx, Arc::new(RealClock), cx)
     }
 
-    fn build(tx: Sender<StorageVerb>, clock: Arc<dyn Clock>, cx: &mut App) -> DiskModule {
+    fn build(tx: Sender<Ask>, clock: Arc<dyn Clock>, cx: &mut App) -> DiskModule {
         DiskModule {
             disk: Disk {
                 state: Rc::new(RefCell::new(DiskState::new(tx, clock))),
@@ -322,7 +340,7 @@ impl DiskModule {
 
     /// Applies the worker's events as they arrive; nothing runs while it has none.
     fn attach(
-        tx: Sender<StorageVerb>,
+        tx: Sender<Ask>,
         mut rx: UnboundedReceiver<Event>,
         clock: Arc<dyn Clock>,
         cx: &mut App,

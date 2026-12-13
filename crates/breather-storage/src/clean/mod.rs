@@ -3,6 +3,7 @@
 //! Each removal re-reads the worktree's facts and judges them on the spot; only
 //! a fresh `Delete` verdict proceeds, and only after its summary is archived.
 
+mod apps;
 mod caches;
 mod lighten;
 mod roots;
@@ -14,6 +15,8 @@ mod tests;
 #[cfg(test)]
 mod tests_act;
 #[cfg(test)]
+mod tests_caches;
+#[cfg(test)]
 mod tests_dry;
 mod worktree;
 
@@ -24,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::report::{Report, RunKind, Skip, StepKind, StepResult, WorktreeRow};
-use crate::sessions::SessionRoots;
+use crate::sessions::{DesktopMemo, SessionRoots};
 use crate::tools::{Tool, ToolError, Tools};
 
 pub use roots::{CONFIG_FILE, DEFAULT_ROOTS};
@@ -50,9 +53,13 @@ pub struct Env {
     pub extra_roots: Vec<PathBuf>,
     pub archive_root: PathBuf,
     pub sessions: SessionRoots,
+    /// Desktop records read once per run and reused by every re-check.
+    pub desktop_memo: DesktopMemo,
     pub npm_cache: PathBuf,
     pub derived_data: PathBuf,
     pub library_caches: PathBuf,
+    pub playwright_browsers: PathBuf,
+    pub stremio_cache: PathBuf,
     pub tools: Tools,
     pub clock: Box<dyn Fn() -> i64>,
     /// Bytes free on the data volume; `None` when the reading failed.
@@ -75,9 +82,12 @@ impl Env {
             ],
             archive_root: home.join(".breather/storage/archive"),
             sessions: SessionRoots::for_home(home),
+            desktop_memo: DesktopMemo::default(),
             npm_cache: home.join(".npm/_cacache"),
             derived_data: home.join("Library/Developer/Xcode/DerivedData"),
             library_caches: home.join("Library/Caches"),
+            playwright_browsers: home.join("Library/Caches/ms-playwright"),
+            stremio_cache: home.join("Library/Application Support/stremio-server/stremio-cache"),
             tools: Tools::resolve(),
             clock: Box::new(crate::facts::now_ms),
             free_space: Box::new(move || disk_free(&disk)),
@@ -140,10 +150,13 @@ pub fn clean_after(env: &Env, scanned: &Report, dry_run: bool) -> Report {
         Tool::Npm,
         &["cache", "clean", "--force"],
     );
+    run.tool_step(StepKind::UvCachePrune, Tool::Uv, &["cache", "prune"]);
     worktree::remove_safe(&mut run);
     caches::build_caches(&mut run);
     caches::docker(&mut run);
     caches::derived_data(&mut run);
+    apps::playwright(&mut run);
+    apps::stremio(&mut run);
     lighten::lighten_idle(&mut run);
     Report {
         kind: if dry_run {

@@ -127,6 +127,12 @@ pub enum StepKind {
     BuildCaches,
     Docker,
     DerivedData,
+    /// `uv cache prune`.
+    UvCachePrune,
+    /// Playwright browser revisions no live project uses.
+    PlaywrightBrowsers,
+    /// Stremio's stream cache entries untouched 14 days.
+    StremioCache,
     Lighten,
     /// On-click steps.
     Delete,
@@ -154,6 +160,12 @@ pub enum Skip {
     NotAWorktree,
     /// `snoozes.json` exists but cannot be read: no automatic action that run.
     SnoozesUnreadable,
+    /// The app that owns the cache is running.
+    AppRunning {
+        app: String,
+    },
+    /// Playwright's `.links` (which projects use which browsers) could not be read.
+    PlaywrightLinksUnreadable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,6 +256,9 @@ pub enum CategoryKind {
     LibraryCaches,
     /// `node_modules`, `.next`, `dist`, `.turbo`, `target` of main checkouts.
     BuildOutput,
+    UvCache,
+    PlaywrightBrowsers,
+    StremioCache,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

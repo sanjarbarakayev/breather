@@ -2,8 +2,10 @@
 //! never touches the disk itself.
 
 mod ctl;
+mod now;
 
 pub use ctl::Storage;
+pub use now::{Current, storage_now};
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};

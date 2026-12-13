@@ -18,7 +18,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 pub fn scan(env: &Env) -> Report {
     let started_ms = env.now();
     let free_before = env.free();
-    let index = SessionIndex::load(&env.sessions);
+    let index = SessionIndex::load_in(&env.sessions, &env.desktop_memo);
     let procs = ProcessCwds::scan(&env.tools);
     let mut log: Vec<String> = env.config_problem.iter().cloned().collect();
     let snoozed = snooze::snoozes(&env.archive_root).unwrap_or_else(|problem| {
@@ -80,11 +80,11 @@ fn categories(env: &Env, rows: &[crate::report::WorktreeRow]) -> Vec<Category> {
         tools,
         std::slice::from_ref(&env.derived_data),
     ));
-    // Whole-folder `du`; the incremental per-entry bookkeeping is a later refinement.
+    // Per entry, without the folders a category of their own already counts.
     out.push(sized(
         CategoryKind::LibraryCaches,
         tools,
-        std::slice::from_ref(&env.library_caches),
+        &library_entries(env),
     ));
     let build: Vec<PathBuf> = rows
         .iter()
@@ -93,7 +93,34 @@ fn categories(env: &Env, rows: &[crate::report::WorktreeRow]) -> Vec<Category> {
         .filter(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
         .collect();
     out.push(sized(CategoryKind::BuildOutput, tools, &build));
+    out.push(match uv_cache(tools, probe) {
+        Ok(dir) => sized(CategoryKind::UvCache, tools, &[dir]),
+        Err(skip) => skipped(CategoryKind::UvCache, skip),
+    });
+    out.push(sized(
+        CategoryKind::PlaywrightBrowsers,
+        tools,
+        std::slice::from_ref(&env.playwright_browsers),
+    ));
+    out.push(sized(
+        CategoryKind::StremioCache,
+        tools,
+        std::slice::from_ref(&env.stremio_cache),
+    ));
     out
+}
+
+/// The entries of Library/Caches except Playwright's browsers; the whole folder
+/// when it cannot be listed (then `du` reports why).
+fn library_entries(env: &Env) -> Vec<PathBuf> {
+    match std::fs::read_dir(&env.library_caches) {
+        Ok(rd) => rd
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| *p != env.playwright_browsers)
+            .collect(),
+        Err(_) => vec![env.library_caches.clone()],
+    }
 }
 
 fn skipped(kind: CategoryKind, skip: Skip) -> Category {
@@ -149,15 +176,24 @@ fn tool_skip(tool: Tool, e: &ToolError) -> Skip {
 }
 
 fn pnpm_store(tools: &Tools, probe: Duration) -> Result<PathBuf, Skip> {
+    tool_dir(tools, Tool::Pnpm, &["store", "path"], probe)
+}
+
+fn uv_cache(tools: &Tools, probe: Duration) -> Result<PathBuf, Skip> {
+    tool_dir(tools, Tool::Uv, &["cache", "dir"], probe)
+}
+
+/// A folder a tool prints on stdout; it must be an absolute path.
+fn tool_dir(tools: &Tools, tool: Tool, args: &[&str], probe: Duration) -> Result<PathBuf, Skip> {
     let out = tools
-        .run(Tool::Pnpm, ["store", "path"], None, probe)
-        .map_err(|e| tool_skip(Tool::Pnpm, &e))?;
+        .run(tool, args, None, probe)
+        .map_err(|e| tool_skip(tool, &e))?;
     let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     if out.status.success() && Path::new(&path).is_absolute() {
         Ok(PathBuf::from(path))
     } else {
         Err(Skip::Failed {
-            tool: "pnpm".into(),
+            tool: tool.name().into(),
         })
     }
 }

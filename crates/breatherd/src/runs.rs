@@ -275,6 +275,7 @@ pub fn run_stream(mut stream: UnixStream, req: EnqueueReq, ctx: &Ctx) -> Option<
         Vec::new()
     };
     let project = project_of(&req.cwd);
+    let client_pid = req.client_pid;
     let Ok(reader) = stream.try_clone() else {
         return None;
     };
@@ -288,6 +289,7 @@ pub fn run_stream(mut stream: UnixStream, req: EnqueueReq, ctx: &Ctx) -> Option<
         let mut st = ctx.hub.lock();
         let job = new_job(&st, &ctx.rules, class, project, placing);
         let id = st.queue.enqueue(now_ms(), job);
+        st.queue.set_client(id, client_pid);
         if reserve {
             st.queue.reserve(id, dirs);
         }
