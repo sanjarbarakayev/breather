@@ -47,7 +47,7 @@ pub(super) fn fingerprint(tools: &Tools, wt: &Path) -> Option<u64> {
     for (code, raw) in status_entries(&status) {
         let folder = raw.ends_with('/');
         let rel = raw.trim_end_matches('/');
-        if (code == "??" || code == "!!") && !is_rebuildable(rel, folder) {
+        if (code == "??" || code == "!!") && !is_rebuildable(wt, rel, folder) {
             stat_tree(wt, rel, &mut h)?;
         }
     }
@@ -74,7 +74,7 @@ fn stat_tree(wt: &Path, rel: &str, h: &mut DefaultHasher) -> Option<()> {
         for name in names {
             let child = format!("{rel}/{name}");
             let is_dir = fs::symlink_metadata(wt.join(&child)).is_ok_and(|m| m.is_dir());
-            if !is_rebuildable(&child, is_dir) {
+            if !is_rebuildable(wt, &child, is_dir) {
                 stat_tree(wt, &child, h)?;
             }
         }

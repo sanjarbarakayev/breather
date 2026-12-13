@@ -52,6 +52,9 @@ fn proc(pid: i32, ppid: i32, name: &str, argv: &[&str], started_ms: i64) -> Proc
         argv: argv.iter().map(|s| s.to_string()).collect(),
         cwd: None,
         footprint: 0,
+        cpu_ns: 0,
+        disk_written: 0,
+        out_bytes: None,
         started_ms,
         has_tty: false,
     }

@@ -3,7 +3,7 @@
 
 use std::io::{self, Write};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use breather_proto::{
     AdmitReason, EnqueueMode, EnqueueReq, Request, RunContext, RunEvent, RunSummary,
@@ -166,7 +166,13 @@ fn wait_for_slot(args: &RunArgs) -> Slot {
                 say(render::STOPPED);
                 return Slot::Exit(STOPPED_EXIT);
             }
-            RunMsg::Event(RunEvent::Tick | RunEvent::Summary(_) | RunEvent::Notices(_)) => {}
+            RunMsg::Event(
+                RunEvent::Tick
+                | RunEvent::Summary(_)
+                | RunEvent::Notices(_)
+                | RunEvent::Stalled { .. }
+                | RunEvent::Resumed,
+            ) => {}
             RunMsg::Error(_) | RunMsg::Closed | RunMsg::Silent => {
                 return Slot::Without(if shown_id {
                     render::LOST_WAITING
@@ -213,6 +219,12 @@ fn run_plain(argv: &[String]) -> u8 {
     }
 }
 
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
 fn run_queued(mut stream: RunStream, id: u64, argv: &[String]) -> u8 {
     // Dropping the stream before `Started` gives the slot back unrecorded.
     let mut job = match start(argv, Some(id)) {
@@ -237,7 +249,13 @@ fn run_queued(mut stream: RunStream, id: u64, argv: &[String]) -> u8 {
             continue;
         }
         match stream.recv(POLL) {
-            None | Some(RunMsg::Event(_)) => {}
+            None => {}
+            Some(RunMsg::Event(RunEvent::Stalled { since_ms, reason })) => {
+                let minutes = u64::try_from(render::minutes(since_ms, now_ms())).unwrap_or(0);
+                say(&render::stalled(minutes, &reason, id));
+            }
+            Some(RunMsg::Event(RunEvent::Resumed)) => say(render::RESUMED),
+            Some(RunMsg::Event(_)) => {}
             Some(RunMsg::Error(_) | RunMsg::Closed | RunMsg::Silent) => {
                 say(render::LOST_RUNNING);
                 live = false;

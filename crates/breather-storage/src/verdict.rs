@@ -8,6 +8,8 @@ use crate::sessions::SessionRef;
 pub use breather_proto::storage::{Reason, Verdict};
 
 pub const DECIDE_AFTER_MS: i64 = 14 * 86_400_000;
+/// A younger agent worktree is kept: Claude Code may not have registered its session yet.
+pub const JUST_CREATED_MS: i64 = 3_600_000;
 
 /// Order matters: the main checkout and anything unreadable or in use are kept
 /// before work is weighed.
@@ -59,6 +61,10 @@ pub fn judge(f: &Facts, now_ms: i64) -> (Verdict, Vec<Reason>) {
     }
     if !in_use.is_empty() {
         return (Verdict::Keep, [in_use, work].concat());
+    }
+    // An unknown birth time is held like a new one.
+    if f.created_ms.is_none_or(|t| now_ms - t < JUST_CREATED_MS) {
+        return (Verdict::Keep, [vec![Reason::JustCreated], work].concat());
     }
     let parked = f
         .registry
@@ -170,6 +176,7 @@ mod tests {
             hidden: 0,
             submodules: 0,
             reflog_only: 0,
+            created_ms: Some(NOW - DAY),
             unknown: vec![],
         }
     }
@@ -206,6 +213,22 @@ mod tests {
         f.last_commit_ms = Some(NOW - 60_000);
         f.newest_mtime_ms = Some(NOW - 60_000);
         assert_eq!(judge(&f, NOW), (Verdict::Delete, vec![Reason::MergedClean]));
+    }
+
+    #[test]
+    fn agent_worktree_made_under_an_hour_ago_is_keep() {
+        // Claude Code may not have registered its session yet.
+        let mut f = agent();
+        f.created_ms = Some(NOW - 59 * 60_000);
+        assert_eq!(judge(&f, NOW), (Verdict::Keep, vec![Reason::JustCreated]));
+        f.created_ms = None;
+        assert_eq!(judge(&f, NOW), (Verdict::Keep, vec![Reason::JustCreated]));
+        f.created_ms = Some(NOW - 61 * 60_000);
+        assert_eq!(judge(&f, NOW).0, Verdict::Delete);
+        // Not an agent worktree: shown as it is, the age does not matter.
+        f.kind = Kind::Other;
+        f.created_ms = Some(NOW - 60_000);
+        assert_eq!(judge(&f, NOW), (Verdict::Keep, vec![Reason::NotAgent]));
     }
 
     #[test]

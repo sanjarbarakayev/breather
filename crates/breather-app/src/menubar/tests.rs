@@ -7,13 +7,14 @@ use crate::machine::model::MachineModel;
 use crate::machine::source::{Link, Snapshot};
 use crate::strings;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 const GIB: u64 = 1_073_741_824;
 
 fn snap() -> Snapshot {
     Snapshot {
-        samples: Vec::new(),
+        samples: Arc::default(),
         jobs: Vec::new(),
         queue: QueueView::default(),
         recent: Vec::new(),
@@ -56,6 +57,7 @@ fn entry(id: u64, kind: &str, started: Option<i64>) -> QueueEntry {
         position: None,
         eta_ms: None,
         admitted: None,
+        stalled: None,
     }
 }
 
@@ -94,7 +96,7 @@ fn menu_caps_at_five_jobs() {
 #[test]
 fn dot_grey_when_disconnected() {
     let mut s = snap();
-    s.samples = vec![sample(Zone::Green)];
+    s.samples = vec![sample(Zone::Green)].into();
     assert_eq!(menu_model(&model(&s)).dot, DotColor::Green);
     s.link = Link::Disconnected {
         last_ok_ms: Some(0),
@@ -112,7 +114,7 @@ fn dot_follows_zone() {
         (Zone::Red, DotColor::Red, strings::ZONE_RED),
     ] {
         let mut s = snap();
-        s.samples = vec![sample(zone)];
+        s.samples = vec![sample(zone)].into();
         let m = menu_model(&model(&s));
         assert_eq!((m.dot, m.zone_line.as_str()), (dot, line));
     }
@@ -121,7 +123,7 @@ fn dot_follows_zone() {
 #[test]
 fn title_empty_when_idle() {
     let mut s = snap();
-    s.samples = vec![sample(Zone::Green)];
+    s.samples = vec![sample(Zone::Green)].into();
     assert_eq!(menu_model(&model(&s)).title, "");
     s.queue.running = vec![entry(1, "build", Some(0))];
     assert_eq!(menu_model(&model(&s)).title, "1 / 0");
@@ -230,7 +232,7 @@ mod clicks {
             let module = cx.update(|cx| MachineModule::attach(action_tx, event_rx, clock, cx));
             let machine = module.machine().clone();
             let mut s = snap();
-            s.samples = vec![sample(Zone::Green)];
+            s.samples = vec![sample(Zone::Green)].into();
             s.queue.running = vec![entry(7, "build", Some(0))];
             s.jobs = vec![job(4242, None, false)];
             event_tx
@@ -303,4 +305,19 @@ mod clicks {
         assert_eq!((rig.opened.get(), rig.quit.get()), (1, 1));
         assert_eq!(rig.actions.try_recv(), Err(TryRecvError::Empty));
     }
+}
+
+#[test]
+fn a_stalled_queue_job_counts_with_the_waiting_ones() {
+    let mut s = snap();
+    let mut e = entry(1, "build", Some(0));
+    e.stalled = Some(breather_proto::Stall {
+        since_ms: 0,
+        reason: "docker pull node:24".to_string(),
+    });
+    s.queue.running = vec![e];
+    let m = model(&s);
+    let menu = menu_model(&m);
+    assert_eq!(menu.title, "0 / 1");
+    assert_eq!(m.badge(), Some(1));
 }

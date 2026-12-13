@@ -59,6 +59,7 @@ impl Daemon {
             attach_within,
             post_grace: Duration::from_millis(200),
             storage_bin: None,
+            ..DaemonOpts::default()
         };
         let handle = Some(run_with(paths, opts).unwrap());
         Self {

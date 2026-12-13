@@ -38,6 +38,21 @@ impl Notices {
         }
     }
 
+    /// Takes back one text the session has not drained yet; false when it was already delivered.
+    pub fn withdraw(&mut self, session: &str, text: &str) -> bool {
+        let Some(q) = self.by_session.get_mut(session) else {
+            return false;
+        };
+        let Some(i) = q.iter().position(|(_, t)| t == text) else {
+            return false;
+        };
+        q.remove(i);
+        if q.is_empty() {
+            self.by_session.remove(session);
+        }
+        true
+    }
+
     pub fn drain(&mut self, session: &str, now_ms: i64) -> Vec<String> {
         self.by_session
             .remove(session)
@@ -94,6 +109,35 @@ mod tests {
         n.push("s", 0, "old".into());
         n.push("s", 1_000_000, "new".into());
         assert_eq!(n.drain("s", MAX_AGE_MS + 1), ["new"]);
+    }
+
+    #[test]
+    fn withdraw_removes_one_undelivered_text() {
+        let mut n = Notices::new();
+        n.push("s1", 0, "a".into());
+        n.push("s1", 1, "b".into());
+        n.push("s1", 2, "a".into());
+        n.push("s2", 2, "a".into());
+        assert!(n.withdraw("s1", "a"));
+        assert_eq!(n.drain("s1", 3), ["b", "a"]);
+        assert_eq!(n.drain("s2", 3), ["a"]);
+    }
+
+    #[test]
+    fn withdraw_after_delivery_finds_nothing() {
+        let mut n = Notices::new();
+        n.push("s1", 0, "a".into());
+        assert_eq!(n.drain("s1", 1), ["a"]);
+        assert!(!n.withdraw("s1", "a"));
+        assert!(!n.withdraw("nobody", "a"));
+    }
+
+    #[test]
+    fn withdrawing_the_last_text_drops_the_session() {
+        let mut n = Notices::new();
+        n.push("s1", 0, "a".into());
+        assert!(n.withdraw("s1", "a"));
+        assert!(!n.by_session.contains_key("s1"));
     }
 
     #[test]

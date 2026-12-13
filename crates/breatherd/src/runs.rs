@@ -88,6 +88,8 @@ pub struct RunMail {
     /// The Bash call a reservation is for, and when its Post hook came.
     pub tool_use: Option<String>,
     pub ended_at: Option<Instant>,
+    /// Stall changes for the client, sent by the stream in order.
+    pub events: VecDeque<RunEvent>,
 }
 
 /// A reservation whose hook has its slot; `hold` keeps it once the run stream is closed.
@@ -548,6 +550,9 @@ impl Run {
         if self.reserve {
             return Step::Hold;
         }
+        if let Some(event) = st.runs.get_mut(&self.id).and_then(|m| m.events.pop_front()) {
+            return Step::Send(event);
+        }
         if !self.started {
             if self.gone || admitted_at.elapsed() >= STARTED_WITHIN {
                 return self.finish(st, now, None, stop, false);
@@ -671,7 +676,18 @@ fn summarize(fin: &FinishedEntry, now: i64, exit_code: Option<i32>, stopped: boo
         hint: e
             .started_ms
             .and_then(|_| hint(&e.kind, &fin.argv, ran_ms, e.peak)),
+        stalled_ms: stalled_ms(fin, now),
     }
+}
+
+/// Ended stalls plus one still open at the finish.
+fn stalled_ms(fin: &FinishedEntry, now: i64) -> u64 {
+    let open = fin
+        .entry
+        .stalled
+        .as_ref()
+        .map_or(0, |s| u64::try_from(now - s.since_ms).unwrap_or(0));
+    fin.stalled_ms.saturating_add(open)
 }
 
 fn finished_run(fin: FinishedEntry, started: i64, now: i64, summary: RunSummary) -> FinishedRun {
@@ -690,5 +706,54 @@ fn finished_run(fin: FinishedEntry, started: i64, now: i64, summary: RunSummary)
         peak: e.peak,
         session: e.session,
         queued: Some(summary),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use breather_proto::Stall;
+
+    fn finished(stalled_ms: u64, open_since: Option<i64>) -> FinishedEntry {
+        FinishedEntry {
+            entry: QueueEntry {
+                id: 1,
+                kind: "gate".into(),
+                project: None,
+                command: "pnpm gate".into(),
+                session: None,
+                context: RunContext::Terminal,
+                enqueued_ms: 0,
+                started_ms: Some(0),
+                cost: 0,
+                footprint: 0,
+                peak: 0,
+                position: None,
+                eta_ms: None,
+                admitted: Some(AdmitReason::Fits),
+                stalled: open_since.map(|since_ms| Stall {
+                    since_ms,
+                    reason: "sleep".into(),
+                }),
+            },
+            argv: Vec::new(),
+            cwd: "/".into(),
+            child: None,
+            stalled_ms,
+        }
+    }
+
+    #[test]
+    fn summary_counts_ended_and_open_stalls() {
+        assert_eq!(
+            summarize(&finished(0, None), 9_000, Some(0), false).stalled_ms,
+            0
+        );
+        assert_eq!(
+            summarize(&finished(500, None), 9_000, None, false).stalled_ms,
+            500
+        );
+        let open = summarize(&finished(500, Some(4_000)), 9_000, None, false);
+        assert_eq!(open.stalled_ms, 5_500);
     }
 }

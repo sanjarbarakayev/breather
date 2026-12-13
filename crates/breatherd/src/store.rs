@@ -256,11 +256,15 @@ impl Store {
     }
 
     /// p90 peak and p50 duration of the last 10 runs per (kind, project); a NULL project groups apart.
+    /// A run that stalled and did not exit 0 counts for the peak only, so a hang never looks usual.
     pub fn costs(&self) -> Result<Vec<CostRow>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT kind, project, peak, ended_ms - started_ms FROM (
-                SELECT kind, project, peak, started_ms, ended_ms,
+            "SELECT kind, project, peak, ended_ms - started_ms,
+                    COALESCE(json_extract(queued, '$.stalled_ms'), 0) > 0
+                        AND COALESCE(json_extract(queued, '$.exit_code'), -1) != 0
+             FROM (
+                SELECT kind, project, peak, started_ms, ended_ms, queued,
                        ROW_NUMBER() OVER (PARTITION BY kind, project ORDER BY ended_ms DESC, id DESC) AS rn
                 FROM runs
                 WHERE NOT (peak = 0 AND ended_ms <= started_ms)
@@ -272,21 +276,22 @@ impl Store {
                 row.get::<_, Option<String>>(1)?,
                 row.get::<_, i64>(2)? as u64,
                 row.get::<_, i64>(3)?.max(0) as u64,
+                row.get::<_, bool>(4)?,
             ))
         })?;
-        let mut groups: BTreeMap<RunKey, Vec<(u64, u64)>> = BTreeMap::new();
+        let mut groups: BTreeMap<RunKey, Vec<(u64, u64, bool)>> = BTreeMap::new();
         for row in rows {
-            let (kind, project, peak, ran_ms) = row?;
+            let (kind, project, peak, ran_ms, hung) = row?;
             groups
                 .entry((kind, project))
                 .or_default()
-                .push((peak, ran_ms));
+                .push((peak, ran_ms, hung));
         }
         Ok(groups
             .into_iter()
             .filter_map(|((kind, project), runs)| {
                 let peaks: Vec<u64> = runs.iter().map(|r| r.0).collect();
-                let durations: Vec<u64> = runs.iter().map(|r| r.1).collect();
+                let durations: Vec<u64> = runs.iter().filter(|r| !r.2).map(|r| r.1).collect();
                 p90(&peaks).map(|p90_peak| CostRow {
                     kind,
                     project,
@@ -569,6 +574,7 @@ mod tests {
             stopped: false,
             started_by_timeout: true,
             hint: Some("a tip".into()),
+            stalled_ms: 0,
         }
     }
 
@@ -680,6 +686,57 @@ mod tests {
             let mut r = run(Some("breather"), min * 1_000_000, GB);
             r.started_ms = r.ended_ms - min * 60_000;
             store.insert_run(&r).unwrap();
+        }
+        assert_eq!(store.costs().unwrap()[0].p50_ms, 300_000);
+    }
+
+    fn timed(
+        end_min: i64,
+        ran_min: i64,
+        peak: u64,
+        stalled_ms: u64,
+        exit: Option<i32>,
+    ) -> FinishedRun {
+        let mut r = run(Some("breather"), end_min * 1_000_000, peak);
+        r.started_ms = r.ended_ms - ran_min * 60_000;
+        r.queued = Some(RunSummary {
+            ran_ms: (ran_min * 60_000) as u64,
+            stalled_ms,
+            exit_code: exit,
+            ..summary()
+        });
+        r
+    }
+
+    #[test]
+    fn hung_runs_are_left_out_of_p50() {
+        let (_dir, store) = open();
+        for end in 1..=3 {
+            store.insert_run(&timed(end, 5, GB, 0, Some(0))).unwrap();
+        }
+        store
+            .insert_run(&timed(4, 180, 9 * GB, 600_000, None))
+            .unwrap();
+        store
+            .insert_run(&timed(5, 60, GB, 600_000, Some(0)))
+            .unwrap();
+        let row = &store.costs().unwrap()[0];
+        assert_eq!(row.p50_ms, 300_000, "p50 of 5, 5, 5, 60 min");
+        assert_eq!(
+            (row.runs, row.p90_peak),
+            (5, 9 * GB),
+            "the hung run's peak counts"
+        );
+
+        // Here the hung runs would move the median, so leaving them out shows.
+        let (_dir, store) = open();
+        for end in 1..=2 {
+            store.insert_run(&timed(end, 5, GB, 0, Some(0))).unwrap();
+        }
+        for end in 3..=5 {
+            store
+                .insert_run(&timed(end, 180, GB, 600_000, Some(1)))
+                .unwrap();
         }
         assert_eq!(store.costs().unwrap()[0].p50_ms, 300_000);
     }

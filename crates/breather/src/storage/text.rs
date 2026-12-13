@@ -86,6 +86,7 @@ fn reason_text(r: &Reason) -> String {
         Reason::IdleDesktopSession { title } => {
             session_text("Desktop session idle over 14 days", title)
         }
+        Reason::JustCreated => "created under an hour ago".into(),
     }
 }
 

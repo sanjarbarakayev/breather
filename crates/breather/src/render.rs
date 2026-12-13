@@ -243,6 +243,15 @@ pub fn wait_minutes(ms: u64) -> u64 {
     minutes_up(ms)
 }
 
+/// Printed when breatherd reports the running job stalled; the job is never stopped for it.
+pub fn stalled(minutes: u64, reason: &str, id: u64) -> String {
+    format!(
+        "no progress for {minutes} min: {reason}. Still running; stop it with Ctrl-C or breather stop {id}."
+    )
+}
+
+pub const RESUMED: &str = "making progress again.";
+
 pub fn summary(exit_code: i32, s: &RunSummary) -> String {
     format!(
         "done (exit {exit_code}), waited {}, ran {}, peak {} GB",

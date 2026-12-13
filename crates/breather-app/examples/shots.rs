@@ -20,7 +20,7 @@ use breather_app::{
 };
 use breather_proto::{
     CostRow, FinishedRun, Job, Origin, Pressure, QueueEntry, QueueView, Request, Response,
-    RunContext, RunSummary, Sample, Zone,
+    RunContext, RunSummary, Sample, Stall, Zone,
 };
 
 const GIB: f64 = 1_073_741_824.0;
@@ -92,6 +92,8 @@ struct Data {
     start_ms: i64,
     first_ms: i64,
     gap: Option<(i64, i64)>,
+    /// Adds a running queue job that went quiet 12 minutes ago.
+    stalled: bool,
 }
 
 impl Data {
@@ -121,6 +123,7 @@ fn entry(id: u64, kind: &str, started: Option<i64>, now: i64, position: Option<u
         position,
         eta_ms: position.map(|p| u64::from(p) * 45_000),
         admitted: None,
+        stalled: None,
     }
 }
 
@@ -167,6 +170,7 @@ fn finished(kind: &str, ended_ms: i64, ran_ms: i64, exit: Option<i32>) -> Finish
             stopped: false,
             started_by_timeout: false,
             hint: None,
+            stalled_ms: 0,
         }),
     }
 }
@@ -194,7 +198,18 @@ fn answer(req: &Request, data: &Data) -> Option<Response> {
                 },
             ],
             queue: QueueView {
-                running: vec![entry(1, "cargo-build", Some(now - 38_000), now, None)],
+                running: {
+                    let mut running = vec![entry(1, "cargo-build", Some(now - 38_000), now, None)];
+                    if data.stalled {
+                        let mut e = entry(4, "docker-pull", Some(now - 15 * MIN), now, None);
+                        e.stalled = Some(Stall {
+                            since_ms: now - 12 * MIN,
+                            reason: "docker pull node:24".to_string(),
+                        });
+                        running.push(e);
+                    }
+                    running
+                },
                 waiting: vec![
                     entry(2, "vitest", None, now, Some(1)),
                     entry(3, "playwright", None, now, Some(2)),
@@ -244,11 +259,19 @@ fn main() {
             start_ms: now - 60 * MIN,
             first_ms: now - 3 * MIN,
             gap: None,
+            stalled: false,
+        },
+        Ok("stalled") => Data {
+            start_ms: now - 60 * MIN,
+            first_ms: now - 60 * MIN,
+            gap: None,
+            stalled: true,
         },
         _ => Data {
             start_ms: now - 60 * MIN,
             first_ms: now - 60 * MIN,
             gap: Some((now - 41 * MIN, now - 38 * MIN)),
+            stalled: false,
         },
     };
     let fake = FakeBreatherd::start();

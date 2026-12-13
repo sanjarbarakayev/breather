@@ -30,6 +30,7 @@ fn entry(id: u64) -> QueueEntry {
         position: Some(1),
         eta_ms: Some(60_000),
         admitted: None,
+        stalled: None,
     }
 }
 
@@ -44,6 +45,7 @@ fn summary() -> RunSummary {
         stopped: false,
         started_by_timeout: true,
         hint: Some("tsc first".into()),
+        stalled_ms: 0,
     }
 }
 
@@ -262,7 +264,7 @@ fn summary_wire_shape() {
     assert_wire(
         r#"{"type":"event","data":{"type":"summary","data":{"id":7,"session":"s1",
             "waited_ms":5000,"ran_ms":90000,"peak":2147483648,"exit_code":0,"stopped":false,
-            "started_by_timeout":true,"hint":"tsc first"}}}"#,
+            "started_by_timeout":true,"hint":"tsc first","stalled_ms":0}}}"#,
         Response::Event(RunEvent::Summary(summary())),
     );
 }
@@ -292,4 +294,16 @@ fn enqueue_without_mode_is_run() {
     )
     .unwrap();
     assert!(matches!(reserve, Request::Enqueue(r) if r.mode == EnqueueMode::Reserve));
+}
+
+#[test]
+fn old_queue_entry_and_summary_json_still_parse() {
+    let mut e = serde_json::to_value(entry(1)).unwrap();
+    e.as_object_mut().unwrap().remove("stalled");
+    let e: QueueEntry = serde_json::from_value(e).unwrap();
+    assert_eq!(e.stalled, None);
+    let mut s = serde_json::to_value(summary()).unwrap();
+    s.as_object_mut().unwrap().remove("stalled_ms");
+    let s: RunSummary = serde_json::from_value(s).unwrap();
+    assert_eq!(s.stalled_ms, 0);
 }

@@ -464,3 +464,75 @@ fn freed_is_measured_not_du() {
     assert_eq!(r.free_before, Some(10 * GB));
     assert_eq!(r.free_after, Some(12 * GB));
 }
+
+#[test]
+fn automatic_remove_refuses_a_commit_made_after_the_recheck() {
+    let lab = lab();
+    let done = lab.done("done");
+    let real_git = crate::tools::Tools::resolve().git.unwrap();
+    let once = lab.marks.join("git-once");
+    // The summary's `merge-base <base> <head>` runs after the recheck: commit on the detached HEAD there.
+    lab.fake(
+        "git",
+        &format!(
+            "'{git}' \"$@\"; s=$?\ncase \" $* \" in *' merge-base '*) case \" $* \" in *--is-ancestor*) ;; *) [ -e '{once}' ] || {{ touch '{once}'; GIT_AUTHOR_NAME=T GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=T GIT_COMMITTER_EMAIL=t@example.invalid '{git}' -C '{wt}' commit -q --allow-empty -m late; }} ;; esac ;; esac\nexit $s",
+            git = real_git.display(),
+            once = once.display(),
+            wt = done.display(),
+        ),
+    );
+
+    let r = clean(&lab.env(), false);
+
+    assert!(
+        lab.marks.join("git-once").exists(),
+        "the late commit never ran"
+    );
+    assert!(done.exists(), "{:#?}", row(&r, &done).outcome);
+    assert!(
+        matches!(
+            row(&r, &done).outcome,
+            Some(Outcome::ChangedWhileArchiving { .. })
+        ),
+        "{:#?}",
+        row(&r, &done).outcome
+    );
+}
+
+#[test]
+fn automatic_remove_bundles_a_squash_merged_head() {
+    let lab = lab();
+    let wt = lab.done("squashed");
+    write(&wt.join("feature.txt"), "feature\n");
+    git(&wt, &["add", "feature.txt"]);
+    git(&wt, &["commit", "-q", "-m", "feature"]);
+    let head = git(&wt, &["rev-parse", "HEAD"]).trim().to_owned();
+    // The same patch lands on main as another commit: `git cherry` says `-`, HEAD is no ancestor.
+    git(&lab.fx.main, &["cherry-pick", "-x", &head]);
+    let ancestor = std::process::Command::new("git")
+        .args([
+            "-C",
+            lab.fx.main.to_str().unwrap(),
+            "merge-base",
+            "--is-ancestor",
+            &head,
+            "main",
+        ])
+        .status()
+        .unwrap();
+    assert!(!ancestor.success(), "the fixture needs a non-ancestor HEAD");
+    git(&lab.fx.main, &["push", "-q", "origin", "main"]);
+
+    let r = clean(&lab.env(), false);
+
+    let Some(Outcome::Removed { archive, .. }) = &row(&r, &wt).outcome else {
+        panic!("{:#?}", row(&r, &wt));
+    };
+    let bundle = Path::new(archive).join("head.bundle");
+    assert!(bundle.is_file(), "no bundle for a non-ancestor HEAD");
+    let heads = git(
+        &lab.fx.main,
+        &["bundle", "list-heads", bundle.to_str().unwrap()],
+    );
+    assert!(heads.contains(&head), "{heads}");
+}

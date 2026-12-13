@@ -34,7 +34,8 @@ define_class!(
     unsafe impl NSObjectProtocol for Delegate {}
 
     unsafe impl UNUserNotificationCenterDelegate for Delegate {
-        // A menubar app is always "foreground": still show the banner.
+        // A menubar app is always "foreground": still show the banner, and keep the note in
+        // Notification Center after the banner goes.
         #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
         fn will_present(
             &self,
@@ -42,7 +43,9 @@ define_class!(
             _notification: &UNNotification,
             completion: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
         ) {
-            completion.call((UNNotificationPresentationOptions::Banner,));
+            let shown =
+                UNNotificationPresentationOptions::Banner | UNNotificationPresentationOptions::List;
+            completion.call((shown,));
         }
 
         #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
@@ -84,7 +87,7 @@ fn delivery_failure(title: &str, error: Option<&str>) -> Option<String> {
 }
 
 /// Request numbers start from the launch time, so a new launch never reuses the identifier
-/// of a banner still in Notification Center (which would replace it).
+/// of a note still listed in Notification Center (which would replace it).
 fn first_request_number() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

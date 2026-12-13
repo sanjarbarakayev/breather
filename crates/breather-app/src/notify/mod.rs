@@ -59,7 +59,8 @@ pub fn install(
     .detach();
     // An offline seed is covered by the rules' first-connected baseline; a seed that already
     // has data needs the baseline here.
-    let seed = machine.state().model().clone();
+    // Models are shared, not cloned: one is rebuilt every second with the whole sample window.
+    let seed = machine.state().shared_model();
     let mut notifier = Notifier::new();
     if seed.connected() {
         notifier.baseline(&seed);
@@ -67,7 +68,7 @@ pub fn install(
     let state = RefCell::new((notifier, seed));
     machine
         .observe(cx, move |m, _| {
-            let next = m.state().model().clone();
+            let next = m.state().shared_model();
             let (notifier, prev) = &mut *state.borrow_mut();
             let notes = notifier.step(prev, &next, local_hour());
             *prev = next;

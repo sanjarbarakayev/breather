@@ -86,6 +86,12 @@ reserve is 3 GB in green and 6 GB in yellow. While a call waits, the Claude sess
 it yet. The wait is capped: 8 minutes for subagents and `claude -p` runs, 20 minutes for the main agent.
 After the cap the command starts anyway.
 
+A job that hangs, say a build waiting on a network that never answers, is marked **stalled** after 10
+minutes with no CPU, disk, output or child-process activity, and only once it runs well past its usual
+time. A stalled job gives up its queue slot so the rest of the queue moves on. The session is told on its
+next command and the app shows it with a notification, but Breather never kills it: you stop it with
+`breather stop <id>` or Ctrl-C. Sleep and clock jumps reset the tracking, so waking the Mac flags nothing.
+
 Heavy commands that do not go through the Bash tool, such as those an MCP server, a hook or the status
 line runs, cannot be queued. Breather notices them, flags them, and tells the session to use the Bash tool
 next time.
@@ -114,14 +120,19 @@ Each worktree gets one of four verdicts:
   Never deleted automatically. When free disk runs low, its `node_modules` and build output may be cleared,
   and your files and commits stay.
 - **Lighten**: only `node_modules` and build output go; the worktree stays.
-- **Keep**: worktrees you made yourself, main checkouts, locked worktrees, and anything a live session
-  still uses.
+- **Keep**: worktrees you made yourself, main checkouts, locked worktrees, worktrees created under an
+  hour ago, and anything a live session still uses.
+
+Only folders that really rebuild themselves count as disposable: `node_modules`, framework build output,
+and `bin`/`obj` only next to a .NET project file. Anything else that is ignored by git, such as `.tmp`, is
+treated as your work.
 
 Before anything is deleted, Breather checks every condition again on the spot and writes an archive under
 `~/.breather/storage/archive`. For a worktree you delete yourself from the app, the archive holds a git
 bundle of commits that exist nowhere else, staged changes as patches, and local files. An automatic delete
-only ever removes a merged, clean worktree, so its archive is a short summary. If the archive cannot be
-written, nothing is deleted. Breather never runs `git worktree prune`.
+only ever removes a merged, clean worktree, so its archive is a short summary. HEAD is read again just before
+an automatic delete, and a squash-merged worktree gets a bundle of its commits first. If the archive cannot
+be written, nothing is deleted. Breather never runs `git worktree prune`.
 
 A real clean, by hand or automatic, is refused until you have read a dry run and confirmed it with
 `breather storage reviewed`. Automatic cleanup is also off until you turn it on. When on, it runs daily at 13:00 and whenever free disk

@@ -14,13 +14,18 @@ use crate::freeze::FlagMemory;
 use crate::freeze::apply::{release_all, resume_leftovers};
 use crate::freeze::scan::scan;
 use crate::hub::{Hub, Shared, admit_now, now_ms, refresh_costs};
-use crate::jobs::{Lookups, bash_shells, find_jobs, job_pids, queue_footprints};
+use crate::jobs::{
+    Lookups, bash_shells, find_jobs, job_pids, queue_activity, queue_footprints, queue_runs_docker,
+};
 use crate::log::RateLimitedLog;
+use crate::mac::procs::docker_vm_written;
 use crate::mac::{CpuTicks, ProcReader, read_sample, with_details};
 use crate::paths::Paths;
 use crate::project::project_of;
 use crate::reserve::attach;
 use crate::server::{ATTACH_WITHIN, Ctx, POST_GRACE, bind, serve};
+use crate::stall::Limits;
+use crate::stall_watch::StallWatch;
 use crate::state::State;
 use crate::storage::Storage;
 use crate::store::{SampleTable, Store};
@@ -45,6 +50,8 @@ pub struct DaemonOpts {
     pub post_grace: Duration,
     /// Dir holding the `breather` binary storage runs spawn; `None` turns them off.
     pub storage_bin: Option<PathBuf>,
+    /// Stall thresholds; tests shrink the windows.
+    pub stall_limits: Limits,
 }
 
 impl Default for DaemonOpts {
@@ -55,6 +62,7 @@ impl Default for DaemonOpts {
             attach_within: ATTACH_WITHIN,
             post_grace: POST_GRACE,
             storage_bin: None,
+            stall_limits: Limits::REAL,
         }
     }
 }
@@ -161,7 +169,7 @@ fn sampler(ctx: Arc<Ctx>, test_memory: Option<PathBuf>) {
     }
 }
 
-fn scanner(ctx: Arc<Ctx>, sessions_dir: PathBuf) {
+fn scanner(ctx: Arc<Ctx>, sessions_dir: PathBuf, stall_limits: Limits) {
     let rules = Arc::clone(&ctx.rules);
     let start = Instant::now();
     let mut tracker = Tracker::new();
@@ -169,6 +177,7 @@ fn scanner(ctx: Arc<Ctx>, sessions_dir: PathBuf) {
     let mut log = RateLimitedLog::new();
     let mut reader = ProcReader::new();
     let mut flags = FlagMemory::new();
+    let mut stalls = StallWatch::new(stall_limits);
     while next_tick(&ctx, start, SCAN_EVERY) {
         let now = now_ms();
         if cache.len() > PROJECT_CACHE_MAX {
@@ -217,6 +226,11 @@ fn scanner(ctx: Arc<Ctx>, sessions_dir: PathBuf) {
             jobs
         };
         let footprints = queue_footprints(&procs, &queue_roots);
+        // The VM's write count costs a syscall; only a queue job running `docker` needs it.
+        let vm_written = queue_runs_docker(&procs, &queue_roots)
+            .then(|| docker_vm_written(&procs))
+            .flatten();
+        let activity = queue_activity(&procs, &queue_roots, vm_written);
         let (queued, running, finished) = track(&mut tracker, now, jobs);
         let running = scan(
             &ctx,
@@ -227,13 +241,22 @@ fn scanner(ctx: Arc<Ctx>, sessions_dir: PathBuf) {
             &sessions_dir,
             &mut log,
         );
-        {
+        let stall_changed = {
             let mut st = ctx.hub.lock();
             st.jobs = running.into_iter().chain(queued).collect();
             st.outside_heavy = tracker.any_live();
             for (id, footprint) in footprints {
                 st.queue.observe(id, footprint);
             }
+            let changed = stalls.tick(now, &activity, &mut st);
+            if changed {
+                ctx.hub.changed.notify_all();
+            }
+            changed
+        };
+        // A stalled job gave its slot back.
+        if stall_changed {
+            admit_now(&ctx.hub, now_ms());
         }
         for run in &finished {
             if let Err(e) = ctx.store.insert_run(run) {
@@ -353,7 +376,8 @@ pub fn run_with(paths: Paths, opts: DaemonOpts) -> Result<DaemonHandle> {
     let test_memory = opts.test_memory;
     spawn(&ctx, move |c| sampler(c, test_memory));
     let sessions_dir = paths.sessions.clone();
-    spawn(&ctx, move |c| scanner(c, sessions_dir));
+    let stall_limits = opts.stall_limits;
+    spawn(&ctx, move |c| scanner(c, sessions_dir, stall_limits));
     for (table, period) in [
         (SampleTable::TenSeconds, TEN_SECONDS),
         (SampleTable::OneMinute, ONE_MINUTE),

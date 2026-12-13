@@ -19,20 +19,23 @@ name = "breather-app"
 path = "src/main.rs"
 
 [features]
-test-support = ["dep:tempfile"]
+test-support = [ "dep:tempfile" ]
 # Debug-only screenshots of real windows (`examples/shots.rs`, `shots.sh`).
-driver = ["gpui-kit/driver", "test-support"]
+driver = [
+  "gpui-kit/driver",
+  "test-support"
+]
 
 [[example]]
 name = "shots"
-required-features = ["driver"]
+required-features = [ "driver" ]
 
 [dependencies]
 gpui-kit = { git = "https://github.com/longbridge/gpui-component", rev = "a0b3f49ebe838fa9c02e2cddcbc77e690b1c2ff4" }
 breather = { path = "../breather" }
 breather-proto = { path = "../breather-proto" }
 block2 = "0.6"
-futures = { version = "0.3", default-features = false, features = ["std"] }
+futures = { version = "0.3", default-features = false, features = [ "std" ] }
 libc = "0.2"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = [
@@ -50,8 +53,7 @@ objc2-app-kit = { version = "0.3", features = [
   "NSImage",
   "NSColor",
   "NSCell",
-  "NSText",
-  "NSMenuItem"
+  "NSText"
 ] }
 objc2-foundation = "0.3"
 raw-window-handle = "0.6"

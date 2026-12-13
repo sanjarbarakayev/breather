@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Screenshots of the Machine and Disk pages at 1440x900 against a fake breatherd (debug build, driver feature).
-# Usage: shots.sh <out-dir> [before|disk|readme]
+# Usage: shots.sh <out-dir> [before|disk|readme|stalled]
 #   before: only overview, dark, saved as before-dark.png
+#   stalled: a running job that went quiet; its row (overview) and detail, dark and light
 #   disk: the Machine overview it opens on, then Disk overview, a Decide worktree, its delete prompt
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
@@ -46,6 +47,25 @@ screenshot $out/machine.png
 click id:folder-disk
 wait 500
 screenshot $out/disk.png
+EOF
+  exit 0
+fi
+
+if [[ "$mode" == stalled ]]; then
+  drive stalled <<EOF
+wait 3000
+appearance dark
+wait 500
+screenshot $out/stalled-overview-dark.png
+click id:row-q:4
+wait 1500
+screenshot $out/stalled-job-dark.png
+appearance light
+wait 500
+screenshot $out/stalled-job-light.png
+click id:row-overview
+wait 500
+screenshot $out/stalled-overview-light.png
 EOF
   exit 0
 fi

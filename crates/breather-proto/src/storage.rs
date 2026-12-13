@@ -98,6 +98,8 @@ pub enum Reason {
     IdleDesktopSession {
         title: Option<String>,
     },
+    /// An agent worktree made under an hour ago: its session may not be registered yet.
+    JustCreated,
 }
 
 /// An on-click action on one worktree.

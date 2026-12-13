@@ -87,6 +87,8 @@ pub struct JobInfo {
     pub started_ago_ms: Option<u64>,
     pub waited_ms: Option<u64>,
     pub ran_ms: Option<u64>,
+    /// Why a running queue job went quiet, and for how long.
+    pub stall: Option<(String, u64)>,
     pub actions: Vec<JobAction>,
 }
 
@@ -97,7 +99,7 @@ pub struct MachineState {
     tx: Sender<Action>,
     clock: Arc<dyn Clock>,
     snap: Snapshot,
-    model: MachineModel,
+    model: Rc<MachineModel>,
     now_ms: i64,
     confirm: Option<Confirm>,
     toasts: Toasts,
@@ -119,7 +121,7 @@ fn run_ids(recent: &[FinishedRun]) -> Vec<RunId> {
 
 fn offline() -> Snapshot {
     Snapshot {
-        samples: Vec::new(),
+        samples: Arc::default(),
         jobs: Vec::new(),
         queue: breather_proto::QueueView::default(),
         recent: Vec::new(),
@@ -138,7 +140,7 @@ impl MachineState {
         let now_ms = clock.now_ms();
         MachineState {
             tx,
-            model: MachineModel::new(&snap, now_ms),
+            model: Rc::new(MachineModel::new(&snap, now_ms)),
             clock,
             snap,
             now_ms,
@@ -158,6 +160,11 @@ impl MachineState {
 
     pub fn model(&self) -> &MachineModel {
         &self.model
+    }
+
+    /// The current model by reference count, for a holder that outlives this borrow.
+    pub fn shared_model(&self) -> Rc<MachineModel> {
+        Rc::clone(&self.model)
     }
 
     pub fn now_ms(&self) -> i64 {
@@ -196,7 +203,7 @@ impl MachineState {
                 }
                 self.before = run_ids(&self.snap.recent);
                 self.snap = snap;
-                self.model = MachineModel::new(&self.snap, self.now_ms);
+                self.model = Rc::new(MachineModel::new(&self.snap, self.now_ms));
                 self.shifted.set(true);
                 self.drop_stale_confirm();
                 None
@@ -343,6 +350,10 @@ impl MachineState {
                         None => since(e.enqueued_ms),
                     }),
                     ran_ms: None,
+                    stall: running
+                        .and_then(|e| e.stalled.as_ref())
+                        .filter(|_| !job.is_some_and(|j| j.frozen))
+                        .map(|st| (st.reason.clone(), since(st.since_ms))),
                     actions,
                 })
             }
@@ -374,6 +385,7 @@ impl MachineState {
                     started_ago_ms: Some(since(j.started_ms)),
                     waited_ms: None,
                     ran_ms: None,
+                    stall: None,
                     actions,
                 })
             }
@@ -390,6 +402,7 @@ impl MachineState {
                     started_ago_ms: Some(since(r.started_ms)),
                     waited_ms: r.queued.as_ref().map(|q| q.waited_ms),
                     ran_ms: Some(u64::try_from(r.ended_ms - r.started_ms).unwrap_or(0)),
+                    stall: None,
                     actions: Vec::new(),
                 })
             }

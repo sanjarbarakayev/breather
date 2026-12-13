@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use breather_proto::{AdmitReason, Preview, QueueEntry, QueueView, RunContext};
+use breather_proto::{AdmitReason, Preview, QueueEntry, QueueView, RunContext, Stall};
 
 use crate::admission::{Lane, MemoryNow, RAMP_WINDOW_MS, admit_head};
 
@@ -39,6 +39,8 @@ pub struct FinishedEntry {
     pub argv: Vec<String>,
     pub cwd: String,
     pub child: Option<(i32, i64)>,
+    /// Time spent in stalls that ended; an open stall is added by the caller.
+    pub stalled_ms: u64,
 }
 
 struct Slot {
@@ -57,6 +59,7 @@ struct Slot {
     lapsed: bool,
     /// The pid of the client that enqueued it (`breather run`).
     client_pid: Option<i32>,
+    stalled_ms: u64,
 }
 
 impl Slot {
@@ -67,6 +70,11 @@ impl Slot {
     /// Admitted and holding memory.
     fn running(&self) -> bool {
         self.admitted() && !self.lapsed
+    }
+
+    /// Running and not stalled: a stalled job gives its slot back to admission.
+    fn holds_slot(&self) -> bool {
+        self.running() && self.entry.stalled.is_none()
     }
 
     fn order_key(&self) -> (Lane, i64, u64) {
@@ -122,6 +130,7 @@ impl Queue {
                 position: None,
                 eta_ms: None,
                 admitted: None,
+                stalled: None,
             },
             lane,
             argv: job.argv,
@@ -133,6 +142,7 @@ impl Queue {
             dirs: Vec::new(),
             lapsed: false,
             client_pid: None,
+            stalled_ms: 0,
         });
         id
     }
@@ -172,10 +182,10 @@ impl Queue {
 
     /// Ties a Bash call's shell to a reservation: the one it already has, else one of the
     /// session's unattached reservations admitted no later than `ATTACH_SLACK_MS` after the
-    /// shell started. A single candidate is taken whatever the shell's cwd (a `cd "$DIR"` the
-    /// hook could not follow); with several, those whose dirs hold the cwd come first, and the
-    /// one admitted closest before the shell started wins.
-    pub fn attach(&mut self, session: &str, shell: (i32, i64), cwd: &str) -> Option<u64> {
+    /// shell started. A single candidate is taken whatever the shell's cwd, or none (a `cd "$DIR"`
+    /// the hook could not follow); with several, those whose dirs hold the cwd come first and the
+    /// one admitted closest before the shell started wins. Several and no cwd: none, not a guess.
+    pub fn attach(&mut self, session: &str, shell: (i32, i64), cwd: Option<&str>) -> Option<u64> {
         if let Some(s) = self
             .slots
             .iter()
@@ -198,9 +208,12 @@ impl Queue {
         let in_dir: Vec<&Slot> = candidates
             .iter()
             .copied()
-            .filter(|s| s.dirs.iter().any(|d| d == cwd))
+            .filter(|s| cwd.is_some_and(|cwd| s.dirs.iter().any(|d| d == cwd)))
             .collect();
-        let pool = if candidates.len() > 1 && !in_dir.is_empty() {
+        // Without a cwd several candidates cannot be told apart: attach none rather than guess.
+        let pool = if candidates.len() > 1 && cwd.is_none() {
+            Vec::new()
+        } else if candidates.len() > 1 && !in_dir.is_empty() {
             in_dir
         } else {
             candidates
@@ -256,7 +269,7 @@ impl Queue {
         let mut ramp = self.ramp(now_ms);
         for id in self.waiting_ids() {
             // Entries admitted above are running, so this also covers "admitted this round".
-            let nothing_running = !self.slots.iter().any(Slot::running);
+            let nothing_running = !self.slots.iter().any(Slot::holds_slot);
             let Some(slot) = self.slot_mut(id) else {
                 continue;
             };
@@ -287,6 +300,23 @@ impl Queue {
         }
     }
 
+    /// Flags or clears an admitted entry's stall; true when it changed.
+    pub fn set_stall(&mut self, id: u64, stall: Option<Stall>) -> bool {
+        match self.slot_mut(id).filter(|s| s.admitted()) {
+            Some(s) if s.entry.stalled != stall => {
+                s.entry.stalled = stall;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn add_stalled_ms(&mut self, id: u64, ms: u64) {
+        if let Some(s) = self.slot_mut(id) {
+            s.stalled_ms = s.stalled_ms.saturating_add(ms);
+        }
+    }
+
     /// Removes any entry. A waiting one comes back with `started_ms: None` and
     /// must not be recorded in run history: it never ran.
     pub fn finish(&mut self, id: u64) -> Option<FinishedEntry> {
@@ -297,6 +327,7 @@ impl Queue {
             argv: s.argv,
             cwd: s.cwd,
             child: s.child,
+            stalled_ms: s.stalled_ms,
         })
     }
 
@@ -371,7 +402,7 @@ impl Queue {
             ahead,
             eta_ms,
         };
-        let nothing_running = !self.slots.iter().any(Slot::running);
+        let nothing_running = !self.slots.iter().any(Slot::holds_slot);
         if ahead.is_empty() && admit_head(job.cost, m, self.ramp(now_ms), nothing_running).is_some()
         {
             return preview(0, None, Some(0));
@@ -402,8 +433,9 @@ impl Queue {
     fn ramp(&self, now_ms: i64) -> u64 {
         self.slots
             .iter()
+            // A stalled job's real footprint is already inside measured available memory.
             .filter(|s| {
-                s.running()
+                s.holds_slot()
                     && s.entry
                         .started_ms
                         .is_some_and(|t| now_ms - t < RAMP_WINDOW_MS)
@@ -925,5 +957,63 @@ mod tests {
         );
         let v = q.view(0, &no_history);
         assert_eq!(v.waiting[0].command.chars().count(), 120);
+    }
+
+    fn stall(reason: &str) -> Option<Stall> {
+        Some(Stall {
+            since_ms: 1,
+            reason: reason.into(),
+        })
+    }
+
+    #[test]
+    fn a_stalled_job_does_not_block_the_fallback_start() {
+        let short = mem(Zone::Green, 2 * GIB, false);
+        let (mut q, running) = one(GIB);
+        assert_eq!(q.admit(0, &short), vec![(running, AdmitReason::NotStarved)]);
+        let head = q.enqueue(1, job("test", RunContext::Interactive, 3 * GIB));
+        assert_eq!(q.admit(2, &short), vec![]);
+        assert!(q.set_stall(running, stall("sleep")));
+        assert!(q.set_stall(running, None));
+        assert_eq!(q.admit(3, &short), vec![], "resumed: running again");
+        assert!(q.set_stall(running, stall("sleep")));
+        assert_eq!(q.admit(4, &short), vec![(head, AdmitReason::NotStarved)]);
+        q.enqueue(5, job("test", RunContext::Interactive, 3 * GIB));
+        assert_eq!(q.admit(6, &short), vec![], "the new head is running");
+    }
+
+    #[test]
+    fn a_stalled_job_leaves_the_ramp() {
+        let m = mem(Zone::Green, 6 * GIB, false);
+        let (mut q, running) = one(2 * GIB);
+        assert_eq!(q.admit(0, &m), vec![(running, AdmitReason::Fits)]);
+        let head = q.enqueue(1, job("test", RunContext::Interactive, 2 * GIB));
+        assert_eq!(q.admit(2, &m), vec![], "its unclaimed cost still counts");
+        q.set_stall(running, stall("sleep"));
+        assert_eq!(q.admit(3, &m), vec![(head, AdmitReason::Fits)]);
+    }
+
+    #[test]
+    fn set_stall_reports_change_once() {
+        let (mut q, id) = one(GIB);
+        assert!(!q.set_stall(id, stall("a")), "a waiting entry cannot stall");
+        q.admit(0, &mem(Zone::Green, 64 * GIB, false));
+        assert!(q.set_stall(id, stall("a")));
+        assert!(!q.set_stall(id, stall("a")));
+        assert!(q.set_stall(id, stall("b")));
+        assert_eq!(q.entry(id).and_then(|e| e.stalled.clone()), stall("b"));
+        assert_eq!(q.view(0, &no_history).running[0].stalled, stall("b"));
+        assert!(q.set_stall(id, None));
+        assert!(!q.set_stall(id, None));
+        assert!(!q.set_stall(id + 1, stall("a")));
+    }
+
+    #[test]
+    fn stalled_time_adds_up() {
+        let (mut q, id) = one(GIB);
+        q.admit(0, &mem(Zone::Green, 64 * GIB, false));
+        q.add_stalled_ms(id, 700);
+        q.add_stalled_ms(id, 300);
+        assert_eq!(q.finish(id).map(|f| f.stalled_ms), Some(1_000));
     }
 }

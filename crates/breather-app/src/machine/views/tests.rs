@@ -68,6 +68,7 @@ fn entry(id: u64, kind: &str, started: Option<i64>) -> QueueEntry {
         position: started.is_none().then_some(1),
         eta_ms: None,
         admitted: None,
+        stalled: None,
     }
 }
 
@@ -284,6 +285,25 @@ fn select(cx: &mut TestAppContext, rig: &Rig, row_id: &'static str, key: &str) -
     app.click(cx, row_id);
     assert_eq!(app.selected(cx).as_deref(), Some(key));
     app
+}
+
+#[gpui_kit::test]
+fn stalled_job_page_shows_reason_and_quiet_time(cx: &mut TestAppContext) {
+    let mut stalled = entry(7, "build", Some(NOW - 900_000));
+    stalled.stalled = Some(breather_proto::Stall {
+        since_ms: NOW - 720_000,
+        reason: "docker pull node:24".to_string(),
+    });
+    let rig = Rig::new(Scenario {
+        running: vec![stalled],
+        jobs: vec![running_job(4242, 7)],
+        ..Scenario::default()
+    });
+    let app = select(cx, &rig, "row-q:7", "q:7");
+    assert!(app.shows(cx, strings::D_STALL_REASON));
+    assert!(app.shows(cx, "docker pull node:24"));
+    assert!(app.shows(cx, strings::D_STALL_QUIET));
+    assert!(app.has_id(cx, "stop"));
 }
 
 #[gpui_kit::test]
@@ -528,7 +548,7 @@ fn a_dead_worker_shows_disconnected_not_stale_live_data(cx: &mut TestAppContext)
     let module = cx.update(|cx| MachineModule::attach(action_tx, event_rx, clock, cx));
     let machine = module.machine().clone();
     let live = Snapshot {
-        samples: vec![sample(NOW)],
+        samples: vec![sample(NOW)].into(),
         jobs: Vec::new(),
         queue: breather_proto::QueueView::default(),
         recent: Vec::new(),
@@ -555,6 +575,35 @@ fn a_dead_worker_shows_disconnected_not_stale_live_data(cx: &mut TestAppContext)
     );
     assert_eq!(state.snapshot().samples.len(), 1, "last good data is kept");
     assert_eq!(menu_model(state.model()).dot, DotColor::Grey);
+}
+
+#[gpui_kit::test]
+fn a_snapshot_reaches_the_state_without_copies(cx: &mut TestAppContext) {
+    use crate::machine::source::{Event, Link, Snapshot};
+
+    let clock = Arc::new(ManualClock::new(NOW));
+    let (action_tx, _actions) = std::sync::mpsc::channel();
+    let (event_tx, event_rx) = futures::channel::mpsc::unbounded();
+    let module = cx.update(|cx| MachineModule::attach(action_tx, event_rx, clock, cx));
+    let machine = module.machine().clone();
+    let live = Snapshot {
+        samples: vec![sample(NOW)].into(),
+        jobs: Vec::new(),
+        queue: breather_proto::QueueView::default(),
+        recent: Vec::new(),
+        costs: Vec::new(),
+        freeze_enabled: Some(false),
+        link: Link::Connected,
+    };
+    let samples = live.samples.clone();
+    event_tx
+        .unbounded_send(Event::Snapshot(live))
+        .expect("the app listens");
+    cx.run_until_parked();
+    let state = machine.state();
+    assert!(Arc::ptr_eq(&state.snapshot().samples, &samples));
+    // The notifier holds this same model rather than a clone of it.
+    assert!(std::ptr::eq(&*state.shared_model(), state.model()));
 }
 
 #[gpui_kit::test]

@@ -1,7 +1,7 @@
 use super::*;
 use std::process::Command;
 
-const REBUILDABLE: [&str; 22] = [
+const REBUILDABLE: [&str; 19] = [
     "node_modules",
     ".next",
     "dist",
@@ -16,9 +16,6 @@ const REBUILDABLE: [&str; 22] = [
     "playwright-report",
     ".vite",
     ".svelte-kit",
-    "bin",
-    "obj",
-    ".tmp",
     ".eslintcache",
     ".vercel",
     "storybook-static",
@@ -69,6 +66,17 @@ fn touch_old(path: &Path) {
         .unwrap();
 }
 
+/// Moves a folder's birth time `secs` back: macOS lowers it to an older mtime.
+pub(crate) fn backdate(dir: &Path, secs: u64) {
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+    std::fs::File::open(dir)
+        .unwrap()
+        .set_modified(then)
+        .unwrap();
+    let born = std::fs::metadata(dir).unwrap().created().unwrap();
+    assert!(born <= then, "birth time of {} did not move", dir.display());
+}
+
 pub(crate) fn write(path: &Path, text: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, text).unwrap();
@@ -111,7 +119,14 @@ impl Fixture {
         wt
     }
 
+    /// An agent worktree made two hours ago, past the just-created hold.
     pub(crate) fn agent(&self, name: &str) -> PathBuf {
+        let wt = self.fresh_agent(name);
+        backdate(&wt, 2 * 3_600);
+        wt
+    }
+
+    pub(crate) fn fresh_agent(&self, name: &str) -> PathBuf {
         self.worktree(
             &format!("acme/.claude/worktrees/{name}"),
             &["--detach", "origin/main"],
@@ -546,7 +561,8 @@ fn ignored_output_folder_inside_a_tracked_bin_is_rebuildable() {
     // .NET style: `bin/` is tracked, `bin/Release/` is ignored as a whole; husky ignores files one by one.
     let fx = fixture("[Rr]elease/\n.husky/_/*\n");
     write(&fx.main.join("bin/run.sh"), "echo run\n");
-    git(&fx.main, &["add", "bin/run.sh"]);
+    write(&fx.main.join("App.csproj"), "<Project />\n");
+    git(&fx.main, &["add", "bin/run.sh", "App.csproj"]);
     git(&fx.main, &["commit", "-q", "-m", "bin"]);
     git(&fx.main, &["push", "-q", "origin", "main"]);
     let wt = fx.agent("dotnet");
@@ -757,4 +773,100 @@ fn worktree_of_another_repo_is_unknown() {
     let wt = other.agent("theirs");
     let f = fx.facts(&wt);
     assert!(f.unknown.contains(&Unknown::Worktree), "{:?}", f.unknown);
+}
+
+#[test]
+fn hand_written_bin_and_tmp_folders_block() {
+    // Generic names: without a .NET project beside it, `bin/` is scripts; `.tmp/` is notes.
+    let fx = fixture("bin/\n.tmp/\n");
+    let wt = fx.agent("generic");
+    write(&wt.join("scripts/bin/tool.sh"), "echo tool\n");
+    write(&wt.join(".tmp/notes.md"), "notes\n");
+    let f = fx.facts(&wt);
+    assert_eq!(f.blocking_ignored, vec![".tmp", "scripts/bin"]);
+    let (verdict, reasons) = crate::verdict::judge(&f, now_ms());
+    assert_ne!(verdict, crate::verdict::Verdict::Delete);
+    assert!(
+        reasons
+            .iter()
+            .any(|r| matches!(r, crate::verdict::Reason::LocalFiles { .. })),
+        "{reasons:?}"
+    );
+}
+
+#[test]
+fn dotnet_output_beside_a_project_file_is_rebuildable() {
+    let fx = fixture("bin/\nobj/\n");
+    write(&fx.main.join("MyApp/MyApp.csproj"), "<Project />\n");
+    git(&fx.main, &["add", "MyApp/MyApp.csproj"]);
+    git(&fx.main, &["commit", "-q", "-m", "app"]);
+    git(&fx.main, &["push", "-q", "origin", "main"]);
+    let wt = fx.agent("dotnet-project");
+    write(&wt.join("MyApp/bin/Debug/app.dll"), "x");
+    write(&wt.join("MyApp/obj/project.assets.json"), "{}");
+    write(&wt.join("tools/bin/run.sh"), "echo run\n");
+    assert_eq!(fx.facts(&wt).blocking_ignored, vec!["tools/bin"]);
+}
+
+#[test]
+fn just_created_agent_worktree_is_held() {
+    let fx = fixture("");
+    let wt = fx.fresh_agent("new");
+    let f = fx.facts(&wt);
+    let born = f.created_ms.expect("birth time");
+    assert!((now_ms() - born).abs() < 600_000, "{born}");
+    assert_eq!(
+        crate::verdict::judge(&f, now_ms()),
+        (
+            crate::verdict::Verdict::Keep,
+            vec![crate::verdict::Reason::JustCreated]
+        )
+    );
+    // An hour on, the same merged, clean worktree goes.
+    let later = now_ms() + 3_600_000 + 60_000;
+    assert_eq!(
+        crate::verdict::judge(&f, later).0,
+        crate::verdict::Verdict::Delete
+    );
+}
+
+#[test]
+fn output_names_under_hand_written_bin_or_obj_block() {
+    // A tracked `tools/obj/` and `scripts/bin/` with no .NET project: `sub/` and `Release/` are data.
+    let fx = fixture("sub/\n[Rr]elease/\n");
+    write(&fx.main.join("tools/obj/README.md"), "tools\n");
+    write(&fx.main.join("scripts/bin/run.sh"), "echo run\n");
+    git(
+        &fx.main,
+        &["add", "tools/obj/README.md", "scripts/bin/run.sh"],
+    );
+    git(&fx.main, &["commit", "-q", "-m", "tools"]);
+    git(&fx.main, &["push", "-q", "origin", "main"]);
+    let wt = fx.agent("no-project");
+    write(&wt.join("tools/obj/sub/file.md"), "notes\n");
+    write(&wt.join("scripts/bin/Release/x.sh"), "echo x\n");
+    assert_eq!(
+        fx.facts(&wt).blocking_ignored,
+        vec!["scripts/bin/Release", "tools/obj/sub"]
+    );
+    // Inside an ignored hand-written `obj/`, a child folder is compared, not skipped.
+    let fx = fixture("obj/\n");
+    let wt = fx.agent("ignored-obj");
+    write(&wt.join("tools/obj/notes/a.md"), "notes\n");
+    assert_eq!(fx.facts(&wt).blocking_ignored, vec!["tools/obj"]);
+}
+
+#[test]
+fn output_under_bin_or_obj_beside_a_project_stays_rebuildable() {
+    let fx = fixture("[Rr]elease/\nsub/\n");
+    write(&fx.main.join("MyApp/MyApp.csproj"), "<Project />\n");
+    write(&fx.main.join("MyApp/bin/keep.txt"), "x\n");
+    write(&fx.main.join("MyApp/obj/keep.txt"), "x\n");
+    git(&fx.main, &["add", "MyApp"]);
+    git(&fx.main, &["commit", "-q", "-m", "app"]);
+    git(&fx.main, &["push", "-q", "origin", "main"]);
+    let wt = fx.agent("with-project");
+    write(&wt.join("MyApp/bin/Release/app.dll"), "x");
+    write(&wt.join("MyApp/obj/sub/project.assets.json"), "{}");
+    assert!(fx.facts(&wt).blocking_ignored.is_empty());
 }

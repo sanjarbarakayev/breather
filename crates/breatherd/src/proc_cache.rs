@@ -99,6 +99,9 @@ impl ProcCache {
                 argv,
                 cwd: None,
                 footprint: 0,
+                cpu_ns: 0,
+                disk_written: 0,
+                out_bytes: None,
                 started_ms: entry.started_ms,
                 has_tty,
             });

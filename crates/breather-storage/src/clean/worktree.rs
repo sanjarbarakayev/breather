@@ -155,6 +155,14 @@ fn remove_auto(env: &Env, r: &WorktreeRow, dry_run: bool) -> Outcome {
             };
         }
     };
+    // A commit made since the recheck (on a detached HEAD) would go with the worktree.
+    let git = Git { tools: &env.tools };
+    let head = git.out(&f.path, &["rev-parse", "--verify", "HEAD"]);
+    if head.as_deref().map(str::trim) != Some(f.head.as_str()) {
+        return Outcome::ChangedWhileArchiving {
+            archive: archive.to_string_lossy().into_owned(),
+        };
+    }
     remove(env, &f, archive, false)
 }
 
@@ -166,11 +174,27 @@ fn archive(env: &Env, f: &Facts, reason: &str, full: bool) -> Result<PathBuf, Ar
     }
     let dir = ArchiveDir::create(&env.archive_root, f)?;
     write_summary(&dir, f, reason, tools)?;
-    if full {
+    // A squash-merged HEAD counts as merged, yet its own commits are in no ref of base.
+    if full || !ancestor_of_base(tools, f) {
         write_bundle(&dir, f, tools)?;
+    }
+    if full {
         write_local_files(&dir, f, tools)?;
     }
     Ok(dir.path().to_path_buf())
+}
+
+/// HEAD is an ancestor of base; false when git cannot tell.
+fn ancestor_of_base(tools: &crate::tools::Tools, f: &Facts) -> bool {
+    let Some(base) = &f.base else { return false };
+    let git = Git { tools };
+    let args = [
+        "merge-base",
+        "--is-ancestor",
+        f.head.as_str(),
+        base.as_str(),
+    ];
+    matches!(git.code(&f.repo, &args), Some((0, _)))
 }
 
 /// `git worktree remove` (GitButler's through `but`), then drop a merged branch.

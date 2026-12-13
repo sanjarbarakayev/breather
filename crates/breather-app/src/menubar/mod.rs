@@ -138,7 +138,7 @@ pub struct MenuModel {
 
 pub fn menu_model(m: &MachineModel) -> MenuModel {
     let live = m.live_jobs();
-    // Frozen is paused, not running: it counts with the waiting jobs, as the badge does.
+    // Frozen and stalled are not making progress: it counts with the waiting jobs, as the badge does.
     let running = live
         .iter()
         .filter(|j| j.state == LiveState::Running)

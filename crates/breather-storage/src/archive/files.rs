@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use super::{ArchiveDir, ArchiveError, GIT_TIMEOUT, git, git_bytes, publish, temp_path, write_new};
-use crate::facts::{Facts, index_flags, status_entries};
+use crate::facts::{Facts, index_flags, scan_ignored, status_entries};
 use crate::tools::{Tool, Tools};
 
 const TAR_TIMEOUT: Duration = Duration::from_secs(600);
@@ -109,6 +109,8 @@ fn write_tar(
 
 /// Paths on disk to save, relative to the worktree: changed or untracked
 /// (a deleted one is in the patches), hidden from status, ignored and blocking.
+/// Ignored paths are read again here and added to the facts' own: a file made
+/// since the facts were read must be saved too.
 fn local_files(f: &Facts, tools: &Tools) -> Result<BTreeSet<String>, ArchiveError> {
     let status = git(
         tools,
@@ -117,11 +119,14 @@ fn local_files(f: &Facts, tools: &Tools) -> Result<BTreeSet<String>, ArchiveErro
             "status",
             "--porcelain=v1",
             "-z",
+            "--ignored=matching",
             "-uall",
             "--ignore-submodules=none",
         ],
         GIT_TIMEOUT,
     )?;
+    // `f.repo` is the main checkout the facts compared ignored files against.
+    let blocking = scan_ignored(status.as_bytes(), &f.path, &f.repo).blocking;
     let hidden = index_flags(tools, &f.path)
         .ok_or(ArchiveError::Facts("git ls-files failed"))?
         .hidden;
@@ -134,6 +139,7 @@ fn local_files(f: &Facts, tools: &Tools) -> Result<BTreeSet<String>, ArchiveErro
         .chain(hidden)
         .filter(on_disk)
         .chain(f.blocking_ignored.iter().cloned())
+        .chain(blocking)
         .map(|n| n.trim_end_matches('/').to_owned())
         .collect();
     let outside = names.iter().any(|n| {

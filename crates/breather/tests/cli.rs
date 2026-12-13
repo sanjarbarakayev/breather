@@ -148,6 +148,7 @@ fn entry(id: u64, command: &str) -> QueueEntry {
         position: None,
         eta_ms: None,
         admitted: None,
+        stalled: None,
     }
 }
 
@@ -184,6 +185,19 @@ fn render_queued_line() {
 }
 
 #[test]
+fn stalled_line_text() {
+    assert_eq!(
+        render::stalled(10, "docker pull node:24", 13),
+        "no progress for 10 min: docker pull node:24. Still running; stop it with Ctrl-C or breather stop 13."
+    );
+}
+
+#[test]
+fn resumed_line_text() {
+    assert_eq!(render::RESUMED, "making progress again.");
+}
+
+#[test]
 fn render_summary_line() {
     let s = RunSummary {
         id: 1,
@@ -195,6 +209,7 @@ fn render_summary_line() {
         stopped: false,
         started_by_timeout: false,
         hint: None,
+        stalled_ms: 0,
     };
     assert_eq!(
         render::summary(0, &s),

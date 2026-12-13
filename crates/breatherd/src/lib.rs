@@ -20,6 +20,8 @@ pub mod reserve;
 pub mod ring;
 pub mod runs;
 pub mod server;
+pub mod stall;
+pub mod stall_watch;
 pub mod state;
 pub mod storage;
 pub mod store;

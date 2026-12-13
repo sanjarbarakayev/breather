@@ -10,6 +10,8 @@ pub const STOP: &str = "Stop";
 pub const ALLOW: &str = "Allow";
 pub const RESUME: &str = "Resume";
 pub const FROZEN: &str = "frozen";
+pub const STALLED: &str = "Stalled";
+pub const STALLED_FOR: &str = "{state}: no progress for {n} min";
 pub const FLAGGED: &str = "flagged";
 pub const FREEZE_ON: &str = "Freeze: on";
 pub const FREEZE_OFF: &str = "Freeze: off";
@@ -59,6 +61,8 @@ pub const D_ORIGIN: &str = "Source";
 pub const D_SESSION: &str = "Session";
 pub const D_QUEUE_ID: &str = "Queue ID";
 pub const D_STARTED: &str = "Started";
+pub const D_STALL_REASON: &str = "Reason";
+pub const D_STALL_QUIET: &str = "Quiet for";
 pub const D_WAITED: &str = "Waited";
 pub const D_RAN: &str = "Ran for";
 pub const D_PEAK_P90: &str = "Peak memory, p90";
@@ -83,6 +87,8 @@ pub const NOTE_RED_TITLE: &str = "Mac is in the red zone";
 pub const NOTE_RED_BODY: &str = "Memory is low: new jobs wait in the queue";
 pub const NOTE_WAIT_TITLE: &str = "A job has been waiting a long time";
 pub const NOTE_WAIT_BODY: &str = "{kind}: queued for more than 10 minutes";
+pub const NOTE_STALL_TITLE: &str = "A job has stalled";
+pub const NOTE_STALL_BODY: &str = "{kind}: {reason}";
 pub const NOTE_DISK_TITLE: &str = "Low disk space";
 pub const NOTE_DISK_BODY: &str = "Free space dropped below 20 GB";
 
@@ -218,6 +224,7 @@ pub const R_SUBMODULES: &str = "{n} submodule{s}";
 pub const R_LEASED: &str = "held by Claude Desktop";
 pub const R_DESKTOP_SESSION: &str = "Desktop session active recently: {title}";
 pub const R_IDLE_SESSION: &str = "Desktop session idle for 14 days: {title}";
+pub const R_JUST_CREATED: &str = "created under an hour ago";
 pub const UNTITLED: &str = "untitled";
 // Facts that could not be read.
 pub const U_HEAD: &str = "HEAD";
@@ -291,6 +298,7 @@ pub fn reason(r: &breather_proto::storage::Reason) -> String {
             "title",
             title.as_deref().unwrap_or(UNTITLED),
         ),
+        R::JustCreated => R_JUST_CREATED.to_string(),
     }
 }
 
@@ -340,6 +348,8 @@ pub(crate) const ALL: &[&str] = &[
     ALLOW,
     RESUME,
     FROZEN,
+    STALLED,
+    STALLED_FOR,
     FLAGGED,
     FREEZE_ON,
     FREEZE_OFF,
@@ -389,6 +399,8 @@ pub(crate) const ALL: &[&str] = &[
     D_SESSION,
     D_QUEUE_ID,
     D_STARTED,
+    D_STALL_REASON,
+    D_STALL_QUIET,
     D_WAITED,
     D_RAN,
     D_PEAK_P90,
@@ -407,6 +419,8 @@ pub(crate) const ALL: &[&str] = &[
     NOTE_RED_BODY,
     NOTE_WAIT_TITLE,
     NOTE_WAIT_BODY,
+    NOTE_STALL_TITLE,
+    NOTE_STALL_BODY,
     NOTE_DISK_TITLE,
     NOTE_DISK_BODY,
 ];
@@ -538,6 +552,7 @@ pub(crate) const DISK_ALL: &[&str] = &[
     R_LEASED,
     R_DESKTOP_SESSION,
     R_IDLE_SESSION,
+    R_JUST_CREATED,
     UNTITLED,
     U_HEAD,
     U_BASE,
@@ -621,6 +636,7 @@ mod tests {
             R::IdleDesktopSession {
                 title: Some("Fix login".into()),
             },
+            R::JustCreated,
         ];
         let skips = [
             S::MissingTool {

@@ -177,6 +177,15 @@ pub struct QueueEntry {
     pub position: Option<u32>,
     pub eta_ms: Option<u64>,
     pub admitted: Option<AdmitReason>,
+    #[serde(default)]
+    pub stalled: Option<Stall>,
+}
+
+/// A running job that has made no progress for a full quiet window.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Stall {
+    pub since_ms: i64,
+    pub reason: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
@@ -196,6 +205,8 @@ pub struct RunSummary {
     pub stopped: bool,
     pub started_by_timeout: bool,
     pub hint: Option<String>,
+    #[serde(default)]
+    pub stalled_ms: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -228,6 +239,11 @@ pub enum RunEvent {
     Summary(RunSummary),
     /// Sent to a `Reserve` stream just before `Admitted`: the session's pending notices.
     Notices(Vec<String>),
+    Stalled {
+        since_ms: i64,
+        reason: String,
+    },
+    Resumed,
 }
 
 /// What a storage run does; breatherd spawns `breather storage <verb>` through its queue.

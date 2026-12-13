@@ -8,7 +8,8 @@ use std::path::Path;
 use super::same_dir;
 
 /// Folders anyone can rebuild (`pnpm install`, a build); `.husky/_` is matched as a pair.
-pub const REBUILDABLE_DIRS: [&str; 21] = [
+/// `bin` and `obj` count only beside a .NET project file (`DOTNET_DIRS`).
+pub const REBUILDABLE_DIRS: [&str; 18] = [
     "node_modules",
     ".next",
     "dist",
@@ -23,9 +24,6 @@ pub const REBUILDABLE_DIRS: [&str; 21] = [
     "playwright-report",
     ".vite",
     ".svelte-kit",
-    "bin",
-    "obj",
-    ".tmp",
     ".eslintcache",
     ".vercel",
     "storybook-static",
@@ -41,8 +39,14 @@ pub const REBUILDABLE_NAMES: [&str; 4] = [
 
 const COMPARE_LIMIT: usize = 10_000;
 
+/// .NET output folders, and the project files that must sit in the same folder:
+/// a `bin/` of hand-written scripts is data.
+const DOTNET_DIRS: [&str; 2] = ["bin", "obj"];
+const DOTNET_PROJECTS: [&str; 3] = [".csproj", ".fsproj", ".vbproj"];
+
 /// .NET build output that `.gitignore` templates ignore below a tracked `bin/`
 /// or `obj/` (`[Rr]elease/`): the pair (parent, folder); `*` is any folder.
+/// Counts only when a project file sits beside that `bin/` or `obj/`.
 const DOTNET_OUTPUT: [(&str, &str); 5] = [
     ("bin", "Debug"),
     ("bin", "debug"),
@@ -51,28 +55,43 @@ const DOTNET_OUTPUT: [(&str, &str); 5] = [
     ("obj", "*"),
 ];
 
-/// Whether an ignored path can be rebuilt. A folder counts by its own name
-/// (`node_modules`, `.husky/_`, a .NET output folder), never by a name higher
-/// up its path: `build/certs/` under a tracked `build/` is data. A file counts
-/// by its name (`.DS_Store`, `*.log`) or when husky generated it (`.husky/_/`).
-pub fn is_rebuildable(rel: &str, folder: bool) -> bool {
+/// Whether an ignored path under the worktree `wt` can be rebuilt. A folder
+/// counts by its own name (`node_modules`, `.husky/_`, a .NET output folder),
+/// never by a name higher up its path: `build/certs/` under a tracked `build/`
+/// is data. A file counts by its name (`.DS_Store`, `*.log`) or when husky
+/// generated it (`.husky/_/`).
+pub fn is_rebuildable(wt: &Path, rel: &str, folder: bool) -> bool {
     let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
     let Some(last) = parts.last() else {
         return false;
     };
     if folder {
         REBUILDABLE_DIRS.contains(last)
+            || (DOTNET_DIRS.contains(last)
+                && dotnet_project_in(&wt.join(parts[..parts.len() - 1].join("/"))))
             || parts.ends_with(&[".husky", "_"])
-            || parts.windows(2).last().is_some_and(|w| {
+            || (parts.windows(2).last().is_some_and(|w| {
                 DOTNET_OUTPUT
                     .iter()
                     .any(|(parent, name)| w[0] == *parent && (*name == "*" || w[1] == *name))
-            })
+            }) && dotnet_project_in(&wt.join(parts[..parts.len() - 2].join("/"))))
     } else {
         parts.windows(2).any(|w| w == [".husky", "_"])
             || REBUILDABLE_NAMES.contains(last)
             || REBUILDABLE_SUFFIXES.iter().any(|s| last.ends_with(s))
     }
+}
+
+/// `dir` holds a `*.csproj`, `*.fsproj` or `*.vbproj` file.
+fn dotnet_project_in(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            DOTNET_PROJECTS.iter().any(|ext| name.ends_with(ext))
+                && e.file_type().is_ok_and(|t| t.is_file())
+        })
+    })
 }
 
 /// Entries of `git status -z`: (two status letters, path). A rename or copy
@@ -132,7 +151,7 @@ pub(crate) fn scan_ignored(status: &[u8], wt: &Path, main_checkout: &Path) -> Ig
         }
         let folder = raw.ends_with('/');
         let rel = raw.trim_end_matches('/');
-        if is_rebuildable(rel, folder) {
+        if is_rebuildable(wt, rel, folder) {
             if folder {
                 out.rebuildable_dirs.insert(rel.to_owned());
             }
@@ -163,7 +182,7 @@ fn same_tree_as_main(wt: &Path, main_checkout: &Path, rel: &str, walk: Walk) -> 
             return false;
         };
         if !meta.is_dir() {
-            if !(skip && is_rebuildable(&rel, false))
+            if !(skip && is_rebuildable(wt, &rel, false))
                 && !same_as_main(&path, &main_checkout.join(&rel))
             {
                 return false;
@@ -182,7 +201,7 @@ fn same_tree_as_main(wt: &Path, main_checkout: &Path, rel: &str, walk: Walk) -> 
             }
             let child = format!("{rel}/{}", entry.file_name().to_string_lossy());
             let folder = entry.file_type().is_ok_and(|t| t.is_dir());
-            if !(skip && is_rebuildable(&child, folder)) {
+            if !(skip && is_rebuildable(wt, &child, folder)) {
                 stack.push(child);
             }
         }

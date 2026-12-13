@@ -66,6 +66,8 @@ pub struct Facts {
     pub submodules: u32,
     /// Commits only the worktree's HEAD reflog (last 90 days) still reaches.
     pub reflog_only: u32,
+    /// Birth time of the worktree folder; `None` when the file system has none.
+    pub created_ms: Option<i64>,
     pub unknown: Vec<Unknown>,
 }
 
@@ -247,6 +249,7 @@ pub fn collect_with(
         hidden: flags.hidden.len() as u32,
         submodules: flags.submodules.len() as u32,
         reflog_only: reflog,
+        created_ms: created_ms(wt),
         unknown,
     }
 }
@@ -265,6 +268,16 @@ pub(crate) fn is_worktree_top(git: &Git, repo: &Path, wt: &Path) -> bool {
                 .filter_map(|l| l.strip_prefix("worktree "))
                 .any(|p| canon(Path::new(p)) == wt)
         })
+}
+
+/// The folder's birth time: `git worktree add` made it, later writes leave it.
+fn created_ms(wt: &Path) -> Option<i64> {
+    let created = fs::metadata(wt).ok()?.created().ok()?;
+    let ms = created
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis();
+    Some(ms as i64)
 }
 
 pub(crate) fn now_ms() -> i64 {

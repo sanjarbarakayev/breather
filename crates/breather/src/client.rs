@@ -76,6 +76,8 @@ pub fn request_with_timeout(
 }
 
 /// What a run stream delivers.
+// One message at a time on a stream, so the size gap between variants costs nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum RunMsg {
     Event(RunEvent),

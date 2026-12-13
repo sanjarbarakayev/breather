@@ -27,6 +27,8 @@ const RED_REARM_MS: i64 = 2 * 60_000;
 pub struct Notifier {
     /// Waiting jobs already past the long-wait line, delivered or swallowed by quiet hours.
     waited: HashSet<u64>,
+    /// Queue jobs currently stalled, delivered or swallowed by quiet hours.
+    stalled: HashSet<u64>,
     disk_armed: bool,
     red_armed: bool,
     /// When the zone last left red, while the red note is disarmed.
@@ -43,6 +45,7 @@ impl Notifier {
     pub fn new() -> Notifier {
         Notifier {
             waited: HashSet::new(),
+            stalled: HashSet::new(),
             disk_armed: true,
             red_armed: true,
             left_red_ms: None,
@@ -56,6 +59,7 @@ impl Notifier {
                 self.waited.insert(job.id);
             }
         }
+        self.stalled = m.stalled_jobs().iter().map(|j| j.id).collect();
         self.update_disk(m);
         self.update_red(m);
     }
@@ -125,6 +129,23 @@ impl Notifier {
             self.waited
                 .retain(|id| next.waiting_jobs().iter().any(|j| j.id == *id));
         }
+        for job in next.stalled_jobs() {
+            if self.stalled.insert(job.id) {
+                notes.push(note(
+                    strings::NOTE_STALL_TITLE,
+                    strings::NOTE_STALL_BODY
+                        .replace("{kind}", &job.kind)
+                        .replace("{reason}", &job.reason),
+                    RowId::Queue(job.id),
+                ));
+            }
+        }
+        // A resumed job leaves the set, so stalling again notifies again; a dropped link
+        // empties the view, so keep the ids then.
+        if next.connected() {
+            self.stalled
+                .retain(|id| next.stalled_jobs().iter().any(|j| j.id == *id));
+        }
         if self.update_disk(next) {
             notes.push(note(
                 strings::NOTE_DISK_TITLE,
@@ -170,6 +191,8 @@ pub fn local_hour() -> u8 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use breather_proto::{Pressure, QueueEntry, QueueView, RunContext, Sample, Zone};
 
     use super::Notifier;
@@ -212,13 +235,14 @@ mod tests {
             position: None,
             eta_ms: None,
             admitted: None,
+            stalled: None,
         }
     }
 
     /// A model at `now_ms` where every id in `ids` was enqueued at time 0.
     fn model(zone: Zone, disk_free: u64, ids: &[u64], now_ms: i64) -> MachineModel {
         let snap = Snapshot {
-            samples: vec![sample(zone, disk_free)],
+            samples: vec![sample(zone, disk_free)].into(),
             jobs: Vec::new(),
             queue: QueueView {
                 waiting: ids.iter().map(|id| waiting(*id)).collect(),
@@ -290,6 +314,63 @@ mod tests {
         assert_eq!(notes[0].row_key, "q:8");
     }
 
+    fn with_stall(stalled: bool, now_ms: i64) -> MachineModel {
+        let mut snap = Snapshot {
+            samples: vec![sample(Zone::Green, 100 * GB)].into(),
+            jobs: Vec::new(),
+            queue: QueueView::default(),
+            recent: Vec::new(),
+            costs: Vec::new(),
+            freeze_enabled: None,
+            link: Link::Connected,
+        };
+        let mut e = waiting(7);
+        e.started_ms = Some(0);
+        if stalled {
+            e.stalled = Some(breather_proto::Stall {
+                since_ms: 0,
+                reason: "docker pull node:24".to_string(),
+            });
+        }
+        snap.queue.running = vec![e];
+        MachineModel::new(&snap, now_ms)
+    }
+
+    #[test]
+    fn stall_notifies_once_and_again_after_resume() {
+        let mut n = Notifier::new();
+        let ok = with_stall(false, MIN);
+        let stalled = with_stall(true, 12 * MIN);
+        let notes = n.step(&ok, &stalled, 12);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].row_key, "q:7");
+        assert_eq!(notes[0].body, "build: docker pull node:24");
+        assert!(n.step(&stalled, &with_stall(true, 13 * MIN), 12).is_empty());
+        assert!(
+            n.step(&stalled, &with_stall(false, 14 * MIN), 12)
+                .is_empty()
+        );
+        assert_eq!(n.step(&ok, &with_stall(true, 20 * MIN), 12).len(), 1);
+    }
+
+    #[test]
+    fn stall_in_quiet_hours_is_never_delivered_later() {
+        let mut n = Notifier::new();
+        let ok = with_stall(false, MIN);
+        let stalled = with_stall(true, 12 * MIN);
+        assert!(n.step(&ok, &stalled, 23).is_empty());
+        assert!(n.step(&stalled, &with_stall(true, 13 * MIN), 10).is_empty());
+    }
+
+    #[test]
+    fn stall_seen_at_baseline_does_not_notify() {
+        let mut n = Notifier::new();
+        let stalled = with_stall(true, 12 * MIN);
+        n.baseline(&stalled);
+        assert!(n.step(&stalled, &with_stall(true, 13 * MIN), 12).is_empty());
+        assert!(n.step(&offline(), &stalled, 12).is_empty());
+    }
+
     #[test]
     fn disk_low_rearms_above_22gb() {
         let mut n = Notifier::new();
@@ -334,7 +415,7 @@ mod tests {
 
     fn offline() -> MachineModel {
         let snap = Snapshot {
-            samples: Vec::new(),
+            samples: Arc::default(),
             jobs: Vec::new(),
             queue: QueueView::default(),
             recent: Vec::new(),

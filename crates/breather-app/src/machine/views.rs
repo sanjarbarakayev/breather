@@ -558,6 +558,10 @@ fn job(machine: &Machine, state: &MachineState, info: &JobInfo, cx: &App) -> Any
         let text = format!("{} {}", duration(ms), strings::AGO);
         lines.push(detail_line(strings::D_STARTED, text, cx));
     }
+    if let Some((reason, quiet_ms)) = &info.stall {
+        lines.push(detail_line(strings::D_STALL_REASON, reason.clone(), cx));
+        lines.push(detail_line(strings::D_STALL_QUIET, duration(*quiet_ms), cx));
+    }
     if let Some(ms) = info.waited_ms {
         lines.push(detail_line(strings::D_WAITED, duration(ms), cx));
     }

@@ -27,7 +27,8 @@ pub enum Link {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
-    pub samples: Vec<Sample>,
+    /// Shared with every model built from this snapshot, so a poll copies the window once.
+    pub samples: Arc<[Sample]>,
     pub jobs: Vec<Job>,
     pub queue: QueueView,
     pub recent: Vec<FinishedRun>,
@@ -368,7 +369,7 @@ impl Worker {
 
     fn snapshot(&self) -> Snapshot {
         Snapshot {
-            samples: self.samples.clone(),
+            samples: Arc::from(self.samples.as_slice()),
             jobs: self.jobs.clone(),
             queue: self.queue.clone(),
             recent: self.recent.clone(),

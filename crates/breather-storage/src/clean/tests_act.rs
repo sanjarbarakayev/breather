@@ -347,3 +347,37 @@ fn click_delete_or_lighten_refuses_a_leased_worktree() {
     }
     assert!(wip.join("node_modules/pkg/index.js").exists());
 }
+
+#[test]
+fn act_delete_saves_an_ignored_file_made_after_the_recheck() {
+    let lab = lab();
+    let wt = lab.done("late-env");
+    // du is the recheck's last tool: an ignored `.env` lands before the first fingerprint.
+    let real_du = crate::tools::Tools::resolve().du.unwrap();
+    let once = lab.marks.join("du-once");
+    lab.fake(
+        "du",
+        &format!(
+            "'{}' \"$@\"; s=$?; [ -e '{once}' ] || {{ touch '{once}'; echo SECRET=late > '{env}'; }}; exit $s",
+            real_du.display(),
+            once = once.display(),
+            env = wt.join(".env").display(),
+        ),
+    );
+
+    let r = act(&lab.env(), &wt, Action::Delete);
+
+    match &row(&r, &wt).outcome {
+        Some(Outcome::Removed { archive, .. }) => {
+            let tar = Path::new(archive).join("files.tar.gz");
+            assert!(tar.is_file(), "the late .env was not archived");
+            let out = std::process::Command::new("/usr/bin/tar")
+                .args(["-tzf", tar.to_str().unwrap()])
+                .output()
+                .unwrap();
+            let listed = String::from_utf8(out.stdout).unwrap();
+            assert!(listed.lines().any(|l| l == "./.env"), "{listed}");
+        }
+        other => assert!(wt.join(".env").exists(), "{other:#?}"),
+    }
+}

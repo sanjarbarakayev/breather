@@ -1,5 +1,8 @@
 //! Machine view model: rows, badge, folder summary and chart series built from a `Snapshot`.
 
+use std::cell::OnceCell;
+use std::sync::Arc;
+
 use breather_proto::{FinishedRun, Job, JobRef, QueueEntry, Sample, Zone};
 
 use super::source::{Link, Snapshot};
@@ -41,6 +44,11 @@ pub enum Metric {
     DiskFree,
 }
 
+const METRICS: usize = Metric::DiskFree as usize + 1;
+
+/// Unbroken runs of (ms, value) chart points.
+type Runs = Vec<Vec<(i64, f32)>>;
+
 impl Metric {
     fn value(self, s: &Sample) -> f32 {
         match self {
@@ -60,10 +68,11 @@ impl Metric {
 pub enum LiveState {
     Running,
     Frozen,
+    Stalled,
     Waiting,
 }
 
-/// A job someone may act on, most urgent first: frozen, running, then waiting.
+/// A job someone may act on, most urgent first: frozen, stalled, running, then waiting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveJob {
     pub kind: String,
@@ -80,6 +89,14 @@ pub struct WaitingJob {
     pub waited_ms: u64,
 }
 
+/// A running queue job that has gone quiet, for notification rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StalledJob {
+    pub id: u64,
+    pub kind: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct MachineModel {
     rows: Vec<Row>,
@@ -88,11 +105,14 @@ pub struct MachineModel {
     live: Vec<LiveJob>,
     folder_summary: String,
     zone: Option<Zone>,
-    samples: Vec<Sample>,
+    samples: Arc<[Sample]>,
     waiting: Vec<WaitingJob>,
+    stalled: Vec<StalledJob>,
     /// For each finished run, the index of the run its list row is keyed by.
     recent_row: Vec<Option<usize>>,
     now_ms: i64,
+    /// Series per metric, built on first use: the views ask on every render and mouse move.
+    series: [OnceCell<Runs>; METRICS],
 }
 
 impl MachineModel {
@@ -144,8 +164,22 @@ impl MachineModel {
                     waited_ms: elapsed(now_ms, e.enqueued_ms),
                 })
                 .collect(),
+            stalled: snap
+                .queue
+                .running
+                .iter()
+                .filter(|e| !queue_frozen(snap, e))
+                .filter_map(|e| {
+                    e.stalled.as_ref().map(|st| StalledJob {
+                        id: e.id,
+                        kind: e.kind.clone(),
+                        reason: st.reason.clone(),
+                    })
+                })
+                .collect(),
             recent_row,
             now_ms,
+            series: Default::default(),
         }
     }
 
@@ -187,21 +221,39 @@ impl MachineModel {
         &self.waiting
     }
 
+    /// Running queue jobs that went quiet; a frozen one is not listed.
+    pub fn stalled_jobs(&self) -> &[StalledJob] {
+        &self.stalled
+    }
+
     /// Free disk bytes from the latest sample.
     pub fn disk_free(&self) -> Option<u64> {
         self.samples.last().map(|s| s.disk_free)
     }
 
-    /// Unbroken runs of points: the samples of each 30 s bucket averaged. A bucket with no
+    /// Unbroken runs of points, one per settled 30 s bucket: its samples averaged, drawn at
+    /// the bucket's middle. The oldest and newest buckets are left out because the ring
+    /// still drops and adds samples there, so a drawn point never moves. A bucket with no
     /// samples is a gap and starts a new run.
-    pub fn series(&self, metric: Metric) -> Vec<Vec<(i64, f32)>> {
-        let buckets = self
+    pub fn series(&self, metric: Metric) -> Runs {
+        self.series[metric as usize]
+            .get_or_init(|| self.build_series(metric))
+            .clone()
+    }
+
+    fn build_series(&self, metric: Metric) -> Runs {
+        let buckets: Vec<(i64, f32)> = self
             .samples
             .chunk_by(|a, b| bucket(a) == bucket(b))
-            .map(|chunk| (bucket(&chunk[0]), average(chunk, metric)));
-        let mut runs: Vec<Vec<(i64, f32)>> = Vec::new();
+            .map(|chunk| (bucket(&chunk[0]), average(chunk, metric)))
+            .collect();
+        let settled = buckets
+            .get(1..buckets.len().saturating_sub(1))
+            .unwrap_or(&[]);
+        let mut runs: Runs = Vec::new();
         let mut prev: Option<i64> = None;
-        for (at, point) in buckets {
+        for &(at, value) in settled {
+            let point = (at * BUCKET_MS + BUCKET_MS / 2, value);
             match runs.last_mut() {
                 Some(run) if prev == Some(at - 1) => run.push(point),
                 _ => runs.push(vec![point]),
@@ -228,60 +280,59 @@ fn queue_frozen(snap: &Snapshot, e: &QueueEntry) -> bool {
 
 fn live_jobs(snap: &Snapshot) -> Vec<LiveJob> {
     let queued = snap.queue.running.iter().map(|e| {
-        let frozen = queue_frozen(snap, e);
+        let state = if queue_frozen(snap, e) {
+            LiveState::Frozen
+        } else if e.stalled.is_some() {
+            LiveState::Stalled
+        } else {
+            LiveState::Running
+        };
         (
             e.kind.clone(),
             e.project.clone(),
             JobRef::Queue(e.id),
-            frozen,
+            state,
         )
     });
     let outside = snap.jobs.iter().filter(|j| j.queue_id.is_none()).map(|j| {
-        (
-            j.kind.clone(),
-            j.project.clone(),
-            JobRef::Pid(j.pid),
-            j.frozen,
-        )
-    });
-    let (frozen, running): (Vec<_>, Vec<_>) =
-        queued.chain(outside).partition(|(_, _, _, frozen)| *frozen);
-    let state = |frozen| {
-        if frozen {
+        let state = if j.frozen {
             LiveState::Frozen
         } else {
             LiveState::Running
-        }
-    };
+        };
+        (j.kind.clone(), j.project.clone(), JobRef::Pid(j.pid), state)
+    });
+    let mut active: Vec<_> = queued.chain(outside).collect();
+    // Stable sort keeps the arrival order inside each state.
+    active.sort_by_key(|(_, _, _, state)| match state {
+        LiveState::Frozen => 0,
+        LiveState::Stalled => 1,
+        _ => 2,
+    });
     let waiting = snap.queue.waiting.iter().map(|e| LiveJob {
         kind: e.kind.clone(),
         project: e.project.clone(),
         target: JobRef::Queue(e.id),
         state: LiveState::Waiting,
     });
-    frozen
+    active
         .into_iter()
-        .chain(running)
-        .map(|(kind, project, target, f)| LiveJob {
+        .map(|(kind, project, target, state)| LiveJob {
             kind,
             project,
             target,
-            state: state(f),
+            state,
         })
         .chain(waiting)
         .collect()
 }
-
 fn bucket(s: &Sample) -> i64 {
     s.ts_ms.div_euclid(BUCKET_MS)
 }
 
-/// A bucket's point: mean time and mean value of its samples.
-fn average(chunk: &[Sample], metric: Metric) -> (i64, f32) {
-    let n = chunk.len() as i64;
-    let ts = chunk.iter().map(|s| s.ts_ms).sum::<i64>() / n;
-    let avg = chunk.iter().map(|s| metric.value(s)).sum::<f32>() / n as f32;
-    (ts, avg)
+/// The mean value of a bucket's samples.
+fn average(chunk: &[Sample], metric: Metric) -> f32 {
+    chunk.iter().map(|s| metric.value(s)).sum::<f32>() / chunk.len() as f32
 }
 
 fn summary(snap: &Snapshot) -> String {
@@ -323,8 +374,18 @@ fn running_rows(snap: &Snapshot, now_ms: i64) -> Vec<Row> {
                 .started_ms
                 .or(job.map(|j| j.started_ms))
                 .unwrap_or(e.enqueued_ms);
+            let mut subtitle = project_line(&e.project, footprint);
             let (trailing, tone) = if queue_frozen(snap, e) {
                 (strings::FROZEN.to_string(), Tone::Danger)
+            } else if let Some(stall) = &e.stalled {
+                subtitle = stall.reason.clone();
+                let quiet = elapsed(now_ms, stall.since_ms) / 60_000;
+                (
+                    strings::STALLED_FOR
+                        .replace("{state}", strings::STALLED)
+                        .replace("{n}", &quiet.to_string()),
+                    Tone::Danger,
+                )
             } else {
                 (duration(elapsed(now_ms, started)), Tone::Muted)
             };
@@ -332,7 +393,7 @@ fn running_rows(snap: &Snapshot, now_ms: i64) -> Vec<Row> {
                 id: RowId::Queue(e.id),
                 section: Some(strings::SEC_RUNNING),
                 title: e.kind.clone(),
-                subtitle: project_line(&e.project, footprint),
+                subtitle,
                 trailing,
                 tone,
             }
@@ -460,6 +521,7 @@ fn recent_rows(recent: &[FinishedRun], groups: &[Vec<usize>], now_ms: i64) -> Ve
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use breather_proto::{
@@ -474,7 +536,7 @@ mod tests {
 
     fn snap() -> Snapshot {
         Snapshot {
-            samples: Vec::new(),
+            samples: Arc::default(),
             jobs: Vec::new(),
             queue: QueueView::default(),
             recent: Vec::new(),
@@ -517,6 +579,7 @@ mod tests {
             position: None,
             eta_ms: None,
             admitted: None,
+            stalled: None,
         }
     }
 
@@ -559,6 +622,7 @@ mod tests {
                 stopped: false,
                 started_by_timeout: false,
                 hint: None,
+                stalled_ms: 0,
             }),
         }
     }
@@ -641,10 +705,54 @@ mod tests {
         assert_eq!(row.tone, Tone::Danger);
     }
 
+    fn stalled_entry(id: u64, since_ms: i64) -> QueueEntry {
+        let mut e = entry(id, "build", Some(0));
+        e.stalled = Some(breather_proto::Stall {
+            since_ms,
+            reason: "docker pull node:24".to_string(),
+        });
+        e
+    }
+
+    #[test]
+    fn stalled_queue_job_shows_reason_and_quiet_minutes() {
+        let mut s = snap();
+        s.queue.running = vec![stalled_entry(1, 18 * 60_000)];
+        let m = MachineModel::new(&s, 30 * 60_000);
+        let row = &m.rows()[1];
+        assert_eq!(row.trailing, "Stalled: no progress for 12 min");
+        assert!(row.subtitle.contains("docker pull node:24"));
+        assert_eq!(row.tone, Tone::Danger);
+        assert_eq!(m.live_jobs()[0].state, LiveState::Stalled);
+    }
+
+    #[test]
+    fn badge_counts_stalled_jobs() {
+        let mut s = snap();
+        s.queue.running = vec![entry(1, "tsc", Some(0)), stalled_entry(2, 0)];
+        let m = MachineModel::new(&s, 60_000);
+        assert_eq!(m.badge(), Some(1));
+        assert_eq!(m.live_jobs()[0].target, breather_proto::JobRef::Queue(2));
+        assert_eq!(m.live_jobs()[1].state, LiveState::Running);
+    }
+
+    #[test]
+    fn frozen_wins_over_stalled() {
+        let mut s = snap();
+        s.queue.running = vec![stalled_entry(1, 0)];
+        let mut frozen = job(5, Some(1));
+        frozen.frozen = true;
+        s.jobs = vec![frozen];
+        let m = MachineModel::new(&s, 60_000);
+        assert_eq!(m.live_jobs()[0].state, LiveState::Frozen);
+        assert_eq!(m.rows()[1].trailing, strings::FROZEN);
+        assert!(m.stalled_jobs().is_empty());
+    }
+
     #[test]
     fn folder_summary_text() {
         let mut s = snap();
-        s.samples = vec![sample(0, 11 * GIB + GIB / 2)];
+        s.samples = vec![sample(0, 11 * GIB + GIB / 2)].into();
         s.queue.waiting = vec![entry(2, "tsc", None)];
         assert_eq!(
             MachineModel::new(&s, 0).folder_summary(),
@@ -657,34 +765,63 @@ mod tests {
     #[test]
     fn an_empty_bucket_breaks_the_series() {
         let mut s = snap();
-        // Buckets 0 and 2 hold samples, bucket 1 (30..60 s) none.
-        s.samples = vec![sample(1_000, GIB), sample(20_000, GIB), sample(65_000, GIB)];
+        // Buckets 0, 1, 3 and 4 hold samples, bucket 2 (60..90 s) none.
+        s.samples = vec![
+            sample(1_000, 1),
+            sample(31_000, 1),
+            sample(95_000, 1),
+            sample(125_000, 1),
+        ]
+        .into();
         let runs = MachineModel::new(&s, 0).series(Metric::MemUsed);
-        assert_eq!(runs.len(), 2);
-        assert_eq!(runs[0].len(), 1);
+        assert_eq!(runs, [vec![(45_000, 1.0)], vec![(105_000, 1.0)]]);
         // 49 s apart but in neighbouring buckets: no gap.
-        s.samples = vec![sample(1_000, GIB), sample(50_000, GIB)];
+        s.samples = vec![
+            sample(25_000, 1),
+            sample(31_000, 1),
+            sample(80_000, 1),
+            sample(95_000, 1),
+        ]
+        .into();
         assert_eq!(MachineModel::new(&s, 0).series(Metric::MemUsed).len(), 1);
     }
 
     #[test]
-    fn a_full_hour_is_exactly_120_points() {
+    fn a_full_hour_draws_every_settled_bucket() {
         let mut s = snap();
         s.samples = (0..3_600).map(|i| sample(i * 1_000, GIB)).collect();
         let runs = MachineModel::new(&s, 0).series(Metric::MemUsed);
         assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].len(), 120);
+        // 120 buckets less the oldest and the newest, which may still change.
+        assert_eq!(runs[0].len(), 118);
         assert!(runs[0].windows(2).all(|w| w[1].0 - w[0].0 == 30_000));
     }
 
     #[test]
     fn buckets_average_their_samples() {
         let mut s = snap();
-        s.samples = (0..60)
-            .map(|i| sample(i * 1_000, if i < 30 { 0 } else { 10 }))
+        s.samples = (0..90)
+            .map(|i| sample(i * 1_000, (i / 30) as u64 * 10))
             .collect();
         let runs = MachineModel::new(&s, 0).series(Metric::MemUsed);
-        assert_eq!(runs[0], [(14_500, 0.0), (44_500, 10.0)]);
+        assert_eq!(runs, [vec![(45_000, 10.0)]]);
+    }
+
+    #[test]
+    fn drawn_points_stay_put_as_samples_come_and_go() {
+        let mut s = snap();
+        // A full ring at 1 s a sample, then one more second: the newest bucket gains a
+        // sample and the oldest loses one, as breatherd's ring does.
+        let ring = |from: i64| -> Vec<Sample> {
+            (from..from + 3_600)
+                .map(|i| sample(i * 1_000, (i * 7 % 13) as u64))
+                .collect()
+        };
+        s.samples = ring(10).into();
+        let before = MachineModel::new(&s, 0).series(Metric::MemUsed);
+        s.samples = ring(11).into();
+        let after = MachineModel::new(&s, 0).series(Metric::MemUsed);
+        assert_eq!(before, after);
     }
 
     #[test]
@@ -800,7 +937,7 @@ mod tests {
     #[test]
     fn waiting_jobs_carry_wait_and_disk_free() {
         let mut s = snap();
-        s.samples = vec![sample(0, GIB)];
+        s.samples = vec![sample(0, GIB)].into();
         let mut e = entry(7, "build", None);
         e.enqueued_ms = 1_000;
         s.queue.waiting = vec![e];
@@ -810,5 +947,13 @@ mod tests {
         assert_eq!(m.waiting_jobs()[0].waited_ms, 60_000);
         assert_eq!(m.disk_free(), Some(100));
         assert_eq!(MachineModel::new(&snap(), 0).disk_free(), None);
+    }
+
+    #[test]
+    fn the_model_shares_the_snapshot_samples() {
+        let mut s = snap();
+        s.samples = vec![sample(0, GIB)].into();
+        let m = MachineModel::new(&s, 0);
+        assert!(Arc::ptr_eq(&m.samples, &s.samples));
     }
 }

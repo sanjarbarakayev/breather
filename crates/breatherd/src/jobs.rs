@@ -4,6 +4,7 @@ use breather_proto::{Job, Origin};
 use breather_rules::HeavyRules;
 
 use crate::redact::redact_argv;
+use crate::stall::{Activity, ProcActivity};
 
 pub struct Proc {
     pub pid: i32,
@@ -12,6 +13,9 @@ pub struct Proc {
     pub argv: Vec<String>,
     pub cwd: Option<String>,
     pub footprint: u64,
+    pub cpu_ns: u64,
+    pub disk_written: u64,
+    pub out_bytes: Option<u64>,
     pub started_ms: i64,
     pub has_tty: bool,
 }
@@ -175,6 +179,18 @@ fn root_id(proc: &Proc, queue_roots: &HashMap<i32, (u64, i64)>) -> Option<u64> {
         .map(|(id, _)| *id)
 }
 
+/// A queue root's subtree minus any nested queue root's own subtree.
+fn queue_subtree<'a>(
+    root: &'a Proc,
+    tree: &Tree<'a>,
+    queue_roots: &HashMap<i32, (u64, i64)>,
+) -> Vec<&'a Proc> {
+    tree.subtree(root)
+        .into_iter()
+        .filter(|p| p.pid == root.pid || !is_nested_root(p, root, tree, queue_roots))
+        .collect()
+}
+
 /// Memory of each queue job: its root's subtree, minus any nested queue root's own subtree.
 pub fn queue_footprints(
     procs: &[Proc],
@@ -186,14 +202,92 @@ pub fn queue_footprints(
         let Some(id) = root_id(root, queue_roots) else {
             continue;
         };
-        let sum = tree
-            .subtree(root)
+        let sum = queue_subtree(root, &tree, queue_roots)
             .iter()
-            .filter(|p| p.pid == root.pid || !is_nested_root(p, root, &tree, queue_roots))
             .fold(0u64, |sum, p| sum.saturating_add(p.footprint));
         sums.insert(id, sum);
     }
     sums
+}
+
+const REASON_MAX: usize = 120;
+
+/// CPU, disk and output readings of each queue job's tree, for stall detection.
+pub fn queue_activity(
+    procs: &[Proc],
+    queue_roots: &HashMap<i32, (u64, i64)>,
+    vm_written: Option<u64>,
+) -> HashMap<u64, Activity> {
+    let tree = Tree::new(procs);
+    let mut out = HashMap::new();
+    for root in procs {
+        let Some(id) = root_id(root, queue_roots) else {
+            continue;
+        };
+        let members = queue_subtree(root, &tree, queue_roots);
+        let out_bytes = members
+            .iter()
+            .filter_map(|p| p.out_bytes)
+            .reduce(u64::saturating_add);
+        let has_docker = members.iter().any(|p| p.name == "docker");
+        let reason = members
+            .iter()
+            .max_by_key(|p| (depth_below(p, root, &tree), p.started_ms))
+            .map(|p| reason_of(p))
+            .unwrap_or_default();
+        out.insert(
+            id,
+            Activity {
+                procs: members
+                    .iter()
+                    .map(|p| ProcActivity {
+                        pid: p.pid,
+                        started_ms: p.started_ms,
+                        cpu_ns: p.cpu_ns,
+                        disk_written: p.disk_written,
+                    })
+                    .collect(),
+                out_bytes,
+                vm_written: vm_written.filter(|_| has_docker),
+                reason,
+            },
+        );
+    }
+    out
+}
+
+/// True when some queue job's tree runs `docker`, the only case that needs the VM's write count.
+pub fn queue_runs_docker(procs: &[Proc], queue_roots: &HashMap<i32, (u64, i64)>) -> bool {
+    if !procs.iter().any(|p| p.name == "docker") {
+        return false;
+    }
+    let tree = Tree::new(procs);
+    procs
+        .iter()
+        .filter(|root| root_id(root, queue_roots).is_some())
+        .any(|root| {
+            queue_subtree(root, &tree, queue_roots)
+                .iter()
+                .any(|p| p.name == "docker")
+        })
+}
+
+/// Steps from `proc` up to `top`; 0 for `top` itself.
+fn depth_below(proc: &Proc, top: &Proc, tree: &Tree) -> usize {
+    if proc.pid == top.pid {
+        return 0;
+    }
+    ancestors(proc, &tree.by_pid)
+        .position(|p| p.pid == top.pid)
+        .map_or(0, |i| i + 1)
+}
+
+fn reason_of(proc: &Proc) -> String {
+    redact_argv(&proc.argv)
+        .join(" ")
+        .chars()
+        .take(REASON_MAX)
+        .collect()
 }
 
 /// True when a queue root sits between `proc` (inclusive) and `top` (exclusive).
@@ -384,6 +478,9 @@ mod tests {
             argv: argv.iter().map(|s| s.to_string()).collect(),
             cwd: Some("/work/breather".to_string()),
             footprint,
+            cpu_ns: 0,
+            disk_written: 0,
+            out_bytes: None,
             started_ms: 1000,
             has_tty: false,
         }
@@ -911,5 +1008,128 @@ mod tests {
         let jobs = find_jobs(&procs, &HeavyRules::builtin(), &lookups(&|_| None, &roots));
         assert_eq!(jobs.len(), 2);
         assert!(jobs.iter().all(|j| j.queue_id == Some(7)), "{jobs:?}");
+    }
+
+    fn with_io(mut p: Proc, cpu_ns: u64, disk_written: u64, out_bytes: Option<u64>) -> Proc {
+        p.cpu_ns = cpu_ns;
+        p.disk_written = disk_written;
+        p.out_bytes = out_bytes;
+        p
+    }
+
+    fn activity_procs() -> [Proc; 4] {
+        [
+            with_io(proc(10, 1, "zsh", &["zsh"], 0), 5, 50, Some(100)),
+            with_io(proc(11, 10, "node", &["node", "a.js"], 0), 7, 70, None),
+            with_io(proc(20, 1, "node", &["node", "other"], 0), 9, 90, Some(1)),
+            proc(1, 0, "launchd", &["launchd"], 0),
+        ]
+    }
+
+    #[test]
+    fn activity_covers_the_queue_subtree_only() {
+        let roots = HashMap::from([(10, (3u64, 1000))]);
+        let got = queue_activity(&activity_procs(), &roots, None);
+        let a = &got[&3];
+        let mut pids: Vec<_> = a.procs.iter().map(|p| p.pid).collect();
+        pids.sort();
+        assert_eq!(pids, [10, 11]);
+        let root = a.procs.iter().find(|p| p.pid == 10).unwrap();
+        assert_eq!(
+            (root.cpu_ns, root.disk_written, root.started_ms),
+            (5, 50, 1000)
+        );
+        assert_eq!(got.len(), 1);
+    }
+
+    #[test]
+    fn nested_queue_root_is_left_to_its_own_entry() {
+        let procs = [
+            with_io(proc(1, 0, "zsh", &["zsh"], 0), 1, 1, Some(10)),
+            with_io(proc(2, 1, "node", &["node"], 0), 1, 1, Some(20)),
+            with_io(proc(3, 2, "zsh", &["zsh"], 0), 1, 1, Some(40)),
+            with_io(proc(4, 3, "node", &["node"], 0), 1, 1, Some(80)),
+        ];
+        let roots = HashMap::from([(1, (1u64, 1000)), (3, (2u64, 1000))]);
+        let got = queue_activity(&procs, &roots, None);
+        let pids = |id: u64| {
+            let mut v: Vec<_> = got[&id].procs.iter().map(|p| p.pid).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(pids(1), [1, 2]);
+        assert_eq!(pids(2), [3, 4]);
+        assert_eq!(got[&1].out_bytes, Some(30));
+        assert_eq!(got[&2].out_bytes, Some(120));
+    }
+
+    #[test]
+    fn out_bytes_sum_and_none_without_files() {
+        let roots = HashMap::from([(10, (3u64, 1000))]);
+        assert_eq!(
+            queue_activity(&activity_procs(), &roots, None)[&3].out_bytes,
+            Some(100)
+        );
+        let mut procs = activity_procs();
+        procs[0].out_bytes = None;
+        assert_eq!(queue_activity(&procs, &roots, None)[&3].out_bytes, None);
+        procs[0].out_bytes = Some(4);
+        procs[1].out_bytes = Some(6);
+        assert_eq!(queue_activity(&procs, &roots, None)[&3].out_bytes, Some(10));
+    }
+
+    #[test]
+    fn vm_writes_only_when_docker_is_in_the_tree() {
+        let roots = HashMap::from([(10, (3u64, 1000))]);
+        let plain = queue_activity(&activity_procs(), &roots, Some(999));
+        assert_eq!(plain[&3].vm_written, None);
+        let mut procs = activity_procs();
+        procs[1] = proc(11, 10, "docker", &["docker", "build", "."], 0);
+        let docker = queue_activity(&procs, &roots, Some(999));
+        assert_eq!(docker[&3].vm_written, Some(999));
+        assert_eq!(queue_activity(&procs, &roots, None)[&3].vm_written, None);
+    }
+
+    #[test]
+    fn docker_counts_only_inside_a_queue_tree() {
+        let roots = HashMap::from([(10, (3u64, 1000))]);
+        assert!(!queue_runs_docker(&activity_procs(), &roots));
+        let mut procs = Vec::from(activity_procs());
+        procs.push(proc(50, 1, "docker", &["docker", "ps"], 0));
+        assert!(!queue_runs_docker(&procs, &roots), "outside the queue");
+        procs[1] = proc(11, 10, "docker", &["docker", "pull", "node:24"], 0);
+        assert!(queue_runs_docker(&procs, &roots));
+    }
+
+    #[test]
+    fn reason_is_the_deepest_process_redacted_and_short() {
+        let roots = HashMap::from([(10, (3u64, 1000))]);
+        let mut procs = activity_procs();
+        procs[1] = proc(
+            11,
+            10,
+            "node",
+            &["node", "deploy", "--token", "s3cr3t-value"],
+            0,
+        );
+        let reason = &queue_activity(&procs, &roots, None)[&3].reason;
+        assert_eq!(reason, "node deploy --token ***");
+        assert!(!reason.contains("s3cr3t"));
+
+        let long = "x".repeat(300);
+        procs[1] = proc(11, 10, "node", &["node", &long], 0);
+        let reason = &queue_activity(&procs, &roots, None)[&3].reason;
+        assert_eq!(reason.chars().count(), 120);
+    }
+
+    #[test]
+    fn reason_tie_goes_to_the_newest_process() {
+        let roots = HashMap::from([(10, (3u64, 1000))]);
+        let mut a = proc(11, 10, "node", &["node", "old"], 0);
+        a.started_ms = 2000;
+        let mut b = proc(12, 10, "node", &["node", "new"], 0);
+        b.started_ms = 3000;
+        let procs = [proc(10, 1, "zsh", &["zsh"], 0), a, b];
+        assert_eq!(queue_activity(&procs, &roots, None)[&3].reason, "node new");
     }
 }

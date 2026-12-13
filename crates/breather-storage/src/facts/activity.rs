@@ -42,7 +42,7 @@ pub(crate) fn newest_mtime_ms(
             if meta.is_dir() {
                 let skipped = match skip {
                     Some(dirs) => dirs.contains(&child),
-                    None => is_rebuildable(&child, true),
+                    None => is_rebuildable(root, &child, true),
                 };
                 if name != ".git" && !skipped {
                     stack.push(child);
@@ -50,7 +50,7 @@ pub(crate) fn newest_mtime_ms(
                 continue;
             }
             // A linked worktree's `.git` is a file written at creation, not activity.
-            if name == ".git" || is_rebuildable(&child, false) {
+            if name == ".git" || is_rebuildable(root, &child, false) {
                 continue;
             }
             let ms = meta
@@ -110,6 +110,9 @@ mod tests {
         );
         let skip = BTreeSet::from(["bin".to_owned()]);
         assert_eq!(newest_mtime_ms(dir.path(), Some(&skip), 10), Ok(None));
+        // By name, a lone `bin/` with no .NET project beside it is scripts.
+        assert!(newest_mtime_ms(dir.path(), None, 10).unwrap().is_some());
+        std::fs::rename(dir.path().join("bin"), dir.path().join("node_modules")).unwrap();
         assert_eq!(newest_mtime_ms(dir.path(), None, 10), Ok(None));
     }
 }

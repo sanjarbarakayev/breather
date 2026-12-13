@@ -47,17 +47,11 @@ pub fn attach(st: &mut State, jobs: Vec<Job>, shells: &Shells) -> (Vec<Job>, boo
             let open = job.queue_id.is_none()
                 && job.origin == Origin::Claude
                 && !st.frozen.holds(job.pid, job.started_ms);
-            let shell = shells
-                .get(&(job.pid, job.started_ms))
-                .filter(|_| open)
-                .and_then(|sh| Some((sh, sh.cwd.as_deref()?)));
-            let id = job
-                .session
-                .as_deref()
-                .zip(shell)
-                .and_then(|(session, (sh, cwd))| {
-                    st.queue.attach(session, (sh.pid, sh.started_ms), cwd)
-                });
+            let shell = shells.get(&(job.pid, job.started_ms)).filter(|_| open);
+            let id = job.session.as_deref().zip(shell).and_then(|(session, sh)| {
+                st.queue
+                    .attach(session, (sh.pid, sh.started_ms), sh.cwd.as_deref())
+            });
             match id {
                 Some(id) => {
                     any = true;
@@ -485,6 +479,51 @@ mod tests {
         let id = st.queue.enqueue(0, new_job("s1", "gate", "/x", GIB));
         st.queue.reserve(id, vec!["/x".into()]);
         let (jobs, any) = attach_own(&mut st, vec![job(1, "s1", "gate", 5)]);
+        assert!(!any && jobs[0].queue_id.is_none());
+    }
+
+    fn cwdless_shells(jobs: &[Job]) -> Shells {
+        jobs.iter()
+            .map(|j| {
+                let shell = Shell {
+                    pid: j.pid,
+                    started_ms: j.started_ms,
+                    cwd: None,
+                };
+                ((j.pid, j.started_ms), shell)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn unknown_shell_cwd_still_attaches_a_single_reservation() {
+        let mut st = State::new();
+        let id = reservation(&mut st, "s1", 10_000);
+        let jobs = vec![job(42, "s1", "gate", 50_500)];
+        let (jobs, any) = attach(&mut st, jobs.clone(), &cwdless_shells(&jobs));
+        assert!(any);
+        assert_eq!(jobs[0].queue_id, Some(id));
+        let actions = decide(
+            &jobs,
+            Zone::Red,
+            Some(1_000),
+            &Default::default(),
+            &Default::default(),
+            true,
+            51_000,
+            &mut FlagMemory::new(),
+            &|_| Vec::new(),
+        );
+        assert!(actions.is_empty(), "{}", actions.len());
+    }
+
+    #[test]
+    fn unknown_shell_cwd_does_not_guess_between_reservations() {
+        let mut st = State::new();
+        reservation_in(&mut st, "s1", "/a", 10_000);
+        reservation_in(&mut st, "s1", "/b", 10_001);
+        let jobs = vec![job(42, "s1", "gate", 10_500)];
+        let (jobs, any) = attach(&mut st, jobs.clone(), &cwdless_shells(&jobs));
         assert!(!any && jobs[0].queue_id.is_none());
     }
 

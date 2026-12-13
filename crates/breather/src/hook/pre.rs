@@ -109,7 +109,12 @@ fn wait_for_slot(env: &Env, req: EnqueueReq) -> Option<Outcome> {
                 return Some(Outcome::Admitted(notices));
             }
             Some(RunMsg::Event(RunEvent::Stopped)) => return Some(Outcome::Stopped(id)),
-            Some(RunMsg::Event(RunEvent::Tick | RunEvent::Summary(_))) => {}
+            Some(RunMsg::Event(
+                RunEvent::Tick
+                | RunEvent::Summary(_)
+                | RunEvent::Stalled { .. }
+                | RunEvent::Resumed,
+            )) => {}
             Some(RunMsg::Error(_) | RunMsg::Closed | RunMsg::Silent) => return None,
         }
     }

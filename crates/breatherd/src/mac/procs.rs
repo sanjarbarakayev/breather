@@ -12,6 +12,7 @@ const KERN_PROC_ALL: i32 = 0;
 const KERN_PROCARGS2: i32 = 49;
 const PROC_PIDTBSDINFO: i32 = 3;
 const PROC_PIDVNODEPATHINFO: i32 = 9;
+const PROC_PIDFDVNODEPATHINFO: i32 = 2;
 const PROC_FLAG_CONTROLT: u32 = 0x2;
 const RUSAGE_INFO_V4: i32 = 4;
 const PROCARGS_BUF: usize = 1 << 20;
@@ -228,7 +229,15 @@ fn cwd(pid: i32) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-fn footprint(pid: i32) -> u64 {
+#[derive(Default)]
+struct Usage {
+    footprint: u64,
+    cpu_ns: u64,
+    disk_written: u64,
+}
+
+/// One proc_pid_rusage call; `ri_*_time` are mach absolute ticks, converted to nanoseconds.
+fn usage(pid: i32) -> Usage {
     // SAFETY: rusage_info_v4 is plain-old-data, zero is valid.
     let mut ru: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
     // SAFETY: the out-pointer is a live rusage_info_v4, matching flavor V4.
@@ -239,7 +248,92 @@ fn footprint(pid: i32) -> u64 {
             (&mut ru as *mut libc::rusage_info_v4).cast(),
         )
     };
-    if rc == 0 { ru.ri_phys_footprint } else { 0 }
+    if rc != 0 {
+        return Usage::default();
+    }
+    Usage {
+        footprint: ru.ri_phys_footprint,
+        cpu_ns: mach_to_ns(ru.ri_user_time.saturating_add(ru.ri_system_time)),
+        disk_written: ru.ri_diskio_byteswritten,
+    }
+}
+
+#[repr(C)]
+struct TimebaseInfo {
+    numer: u32,
+    denom: u32,
+}
+
+unsafe extern "C" {
+    // The libc crate deprecates its own binding in favour of mach2; one call is not worth a dependency.
+    fn mach_timebase_info(info: *mut TimebaseInfo) -> i32;
+}
+
+fn mach_to_ns(ticks: u64) -> u64 {
+    static TIMEBASE: OnceLock<(u32, u32)> = OnceLock::new();
+    let (numer, denom) = *TIMEBASE.get_or_init(|| {
+        let mut info = TimebaseInfo { numer: 0, denom: 0 };
+        // SAFETY: the out-pointer is a live TimebaseInfo, matching mach_timebase_info_data_t.
+        let rc = unsafe { mach_timebase_info(&mut info) };
+        if rc == 0 && info.denom != 0 {
+            (info.numer, info.denom)
+        } else {
+            (1, 1)
+        }
+    });
+    (u128::from(ticks) * u128::from(numer) / u128::from(denom)).min(u128::from(u64::MAX)) as u64
+}
+
+#[repr(C)]
+struct ProcFileInfo {
+    fi_openflags: u32,
+    fi_status: u32,
+    fi_offset: i64,
+    fi_type: i32,
+    fi_guardflags: u32,
+}
+
+/// `struct vnode_fdinfowithpath` from <sys/proc_info.h>.
+#[repr(C)]
+struct VnodeFdInfoWithPath {
+    pfi: ProcFileInfo,
+    pvip: libc::vnode_info_path,
+}
+
+/// `(dev, ino, size)` of a regular file open on `fd`; None for pipes, ttys, sockets or a closed fd.
+fn fd_file(pid: i32, fd: i32) -> Option<(u32, u64, u64)> {
+    // SAFETY: plain-old-data, zero is valid.
+    let mut info: VnodeFdInfoWithPath = unsafe { std::mem::zeroed() };
+    // SAFETY: the buffer is a live VnodeFdInfoWithPath and its size is passed.
+    let n = unsafe {
+        libc::proc_pidfdinfo(
+            pid,
+            fd,
+            PROC_PIDFDVNODEPATHINFO,
+            (&mut info as *mut VnodeFdInfoWithPath).cast(),
+            size_of::<VnodeFdInfoWithPath>() as i32,
+        )
+    };
+    if n != size_of::<VnodeFdInfoWithPath>() as i32 {
+        return None;
+    }
+    let st = &info.pvip.vip_vi.vi_stat;
+    (u32::from(st.vst_mode) & libc::S_IFMT as u32 == libc::S_IFREG as u32).then_some((
+        st.vst_dev,
+        st.vst_ino,
+        st.vst_size.max(0) as u64,
+    ))
+}
+
+/// Combined size of the regular files behind stdout and stderr, counted once when they are the same file.
+fn out_bytes(pid: i32) -> Option<u64> {
+    let (out, err) = (fd_file(pid, 1), fd_file(pid, 2));
+    match (out, err) {
+        (Some(a), Some(b)) if a.0 == b.0 && a.1 == b.1 => Some(a.2),
+        (Some(a), Some(b)) => Some(a.2.saturating_add(b.2)),
+        (Some(a), None) | (None, Some(a)) => Some(a.2),
+        (None, None) => None,
+    }
 }
 
 /// argv only; the environment that follows in the buffer is never read.
@@ -362,15 +456,19 @@ impl ProcReader {
     }
 }
 
-/// Fills cwd and footprint for `pids`; the rest stay unknown.
+/// Fills cwd, footprint, CPU, disk and output size for `pids`; the rest stay unknown.
 pub fn with_details(procs: Vec<Proc>, pids: &HashSet<i32>) -> Vec<Proc> {
     procs
         .into_iter()
         .map(|p| {
             if pids.contains(&p.pid) {
+                let usage = usage(p.pid);
                 Proc {
                     cwd: cwd(p.pid),
-                    footprint: footprint(p.pid),
+                    footprint: usage.footprint,
+                    cpu_ns: usage.cpu_ns,
+                    disk_written: usage.disk_written,
+                    out_bytes: out_bytes(p.pid),
                     ..p
                 }
             } else {
@@ -378,6 +476,21 @@ pub fn with_details(procs: Vec<Proc>, pids: &HashSet<i32>) -> Vec<Proc> {
             }
         })
         .collect()
+}
+
+/// Bytes written to disk by the Docker Desktop VM, where container I/O ends up.
+pub fn docker_vm_written(procs: &[Proc]) -> Option<u64> {
+    procs
+        .iter()
+        .filter(|p| is_docker_vm(&p.name))
+        .map(|p| usage(p.pid).disk_written)
+        .max()
+}
+
+// Docker Desktop 4.x on this Mac runs the VM as the Virtualization.framework XPC service; `ps`
+// shows com.apple.Virtualization.VirtualMachine, the kernel name is cut to 31 bytes.
+fn is_docker_vm(name: &str) -> bool {
+    name.starts_with("com.apple.Virtualization.Virtu") || name.starts_with("qemu-system")
 }
 
 /// `(pid, ppid, started_ms)` of every process, without names or details: enough to walk a tree.
@@ -416,6 +529,38 @@ mod tests {
         let args = parse_procargs(&buf);
         assert_eq!(args, ["", "hi"]);
         assert!(!args.iter().any(|a| a.contains("SECRET")));
+    }
+
+    #[test]
+    fn docker_vm_is_matched_by_its_truncated_name() {
+        assert!(is_docker_vm("com.apple.Virtualization.Virtua"));
+        assert!(is_docker_vm("com.apple.Virtualization.VirtualMachine"));
+        assert!(is_docker_vm("qemu-system-aarch64"));
+        assert!(!is_docker_vm("com.docker.backend"));
+        assert!(!is_docker_vm("docker"));
+    }
+
+    #[test]
+    fn reads_cpu_and_stdout_size_of_a_child() {
+        use std::process::{Command, Stdio};
+        let path = std::env::temp_dir().join(format!("breatherd-out-{}.txt", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        let mut child = Command::new("sh")
+            .args(["-c", "echo hi; sleep 2"])
+            .stdout(file)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let pids = HashSet::from([child.id() as i32]);
+        let procs = with_details(snapshot(0), &pids);
+        let me = procs.iter().find(|p| p.pid == child.id() as i32).unwrap();
+        let (out, cpu) = (me.out_bytes, me.cpu_ns);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(out, Some(3));
+        assert!(cpu > 0);
     }
 
     #[test]

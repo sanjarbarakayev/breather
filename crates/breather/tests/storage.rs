@@ -71,6 +71,12 @@ fn lab() -> Lab {
             "main",
         ],
     );
+    // Past the one-hour hold on new agent worktrees: macOS lowers the birth time to an older mtime.
+    let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7_200);
+    std::fs::File::open(&worktree)
+        .unwrap()
+        .set_modified(two_hours_ago)
+        .unwrap();
     let real = Tools::resolve();
     for tool in [Tool::Git, Tool::Du, Tool::Tar] {
         std::os::unix::fs::symlink(real.path(tool).unwrap(), bin.join(tool.name())).unwrap();
