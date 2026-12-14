@@ -8,6 +8,8 @@
 	<string>Breather</string>
 	<key>CFBundleDisplayName</key>
 	<string>Breather</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleExecutable</key>
 	<string>breather-app</string>
 	<key>CFBundleIconFile</key>

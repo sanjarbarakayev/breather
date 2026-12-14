@@ -8,6 +8,8 @@ pub struct Paths {
     pub db: PathBuf,
     pub heavy: PathBuf,
     pub sessions: PathBuf,
+    /// Claude Desktop's session records, where inbox titles come from.
+    pub desktop_sessions: PathBuf,
 }
 
 impl Paths {
@@ -28,6 +30,11 @@ impl Paths {
             sessions: std::env::var_os("BREATHER_CLAUDE_SESSIONS")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| user_home.join(".claude/sessions")),
+            desktop_sessions: std::env::var_os("BREATHER_DESKTOP_SESSIONS")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    user_home.join("Library/Application Support/Claude/claude-code-sessions")
+                }),
             heavy: user_home.join(".config/breather/heavy.toml"),
             home,
         })

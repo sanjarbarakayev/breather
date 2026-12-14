@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,21 +14,23 @@ use crate::freeze::FlagMemory;
 use crate::freeze::apply::{release_all, resume_leftovers};
 use crate::freeze::scan::scan;
 use crate::hub::{Hub, Shared, admit_now, now_ms, refresh_costs};
+use crate::inbox::{self, Inbox, Persist, STALE_MS, Session};
 use crate::jobs::{
-    Lookups, bash_shells, find_jobs, job_pids, queue_activity, queue_footprints, queue_runs_docker,
+    Lookups, Proc, bash_shells, find_jobs, job_pids, queue_activity, queue_footprints,
+    queue_runs_docker,
 };
 use crate::log::RateLimitedLog;
-use crate::mac::procs::docker_vm_written;
+use crate::mac::procs::{docker_vm_written, tree};
 use crate::mac::{CpuTicks, ProcReader, read_sample, with_details};
 use crate::paths::Paths;
 use crate::project::project_of;
 use crate::reserve::attach;
-use crate::server::{ATTACH_WITHIN, Ctx, POST_GRACE, bind, serve};
+use crate::server::{ATTACH_WITHIN, Ctx, INBOX_TICK, POST_GRACE, bind, serve};
 use crate::stall::Limits;
 use crate::stall_watch::StallWatch;
 use crate::state::State;
 use crate::storage::Storage;
-use crate::store::{SampleTable, Store};
+use crate::store::{SampleTable, Store, apply_persist};
 use crate::tracker::Tracker;
 
 const SAMPLE_EVERY: Duration = Duration::from_secs(1);
@@ -52,6 +54,10 @@ pub struct DaemonOpts {
     pub storage_bin: Option<PathBuf>,
     /// Stall thresholds; tests shrink the windows.
     pub stall_limits: Limits,
+    /// `gh` binaries to try for PR rows; `None` keeps GitHub off.
+    pub github: Option<Vec<PathBuf>>,
+    /// The inbox worker's period; tests shrink it.
+    pub inbox_tick: Duration,
 }
 
 impl Default for DaemonOpts {
@@ -63,6 +69,8 @@ impl Default for DaemonOpts {
             post_grace: POST_GRACE,
             storage_bin: None,
             stall_limits: Limits::REAL,
+            github: None,
+            inbox_tick: INBOX_TICK,
         }
     }
 }
@@ -77,6 +85,7 @@ impl DaemonHandle {
     /// Closes the listener and every connection; running jobs are not touched.
     pub fn shutdown(self) {
         self.ctx.shutdown();
+        self.ctx.flush_inbox();
         // Wakes the blocked accept so the loop sees the stop flag.
         let _ = UnixStream::connect(&self.sock);
         let _ = self.accept.join();
@@ -268,7 +277,61 @@ fn scanner(ctx: Arc<Ctx>, sessions_dir: PathBuf, stall_limits: Limits) {
         {
             log.log("reading costs failed", &e);
         }
+        inbox_scan(&ctx, &procs, now);
     }
+}
+
+/// Ties sessions to their process and drops those whose process is gone. `now` was taken
+/// before `procs` was read, as `prune` requires.
+fn inbox_scan(ctx: &Ctx, procs: &[Proc], now: i64) {
+    // An empty list is a failed read, not a machine with no processes.
+    if procs.is_empty() {
+        return;
+    }
+    let alive: HashSet<(i32, i64)> = procs.iter().map(|p| (p.pid, p.started_ms)).collect();
+    let by_pid: HashMap<i32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+    let mut st = ctx.hub.lock();
+    let mut persist = st.inbox.update(|s| inbox::procs::resolve(s, &by_pid));
+    persist.extend(
+        st.inbox
+            .prune(now, &|pid, started| alive.contains(&(pid, started))),
+    );
+    ctx.inbox_writer.queue(persist);
+}
+
+/// Stored sessions whose process still runs (same pid and start time) and that had an event
+/// in the last day; the rest are deleted from the store.
+fn restore_inbox(store: &Store, now: i64) -> Inbox {
+    let stored = match store.inbox_sessions() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("breatherd: reading inbox sessions failed: {e:#}");
+            return Inbox::default();
+        }
+    };
+    let alive: Vec<(i32, i64)> = tree().into_iter().map(|(p, _, t)| (p, t)).collect();
+    let (keep, stale) = restorable(stored, now, &alive);
+    let mut persist: Vec<Persist> = stale.into_iter().map(|s| Persist::Delete(s.id)).collect();
+    let mut inbox = Inbox::default();
+    persist.extend(inbox.restore(keep));
+    let mut log = RateLimitedLog::new();
+    apply_persist(store, &persist, &mut log);
+    inbox
+}
+
+/// Splits stored sessions into those to restore and those to delete. An empty `alive` is a
+/// failed read: then only age decides and the first scan judges the pids.
+fn restorable(
+    stored: Vec<Session>,
+    now: i64,
+    alive: &[(i32, i64)],
+) -> (Vec<Session>, Vec<Session>) {
+    let alive: HashSet<(i32, i64)> = alive.iter().copied().collect();
+    stored.into_iter().partition(|s| {
+        now - s.last_event_ms <= STALE_MS
+            && (alive.is_empty()
+                || matches!((s.pid, s.pid_started_ms), (Some(p), Some(t)) if alive.contains(&(p, t))))
+    })
 }
 
 /// Queue jobs are tracked by their run stream; only outside jobs go to the tracker. A job
@@ -349,6 +412,8 @@ pub fn run_with(paths: Paths, opts: DaemonOpts) -> Result<DaemonHandle> {
         Err(e) => eprintln!("breatherd: resuming processes left frozen failed: {e:#}"),
     }
     let mut state = State::new();
+    state.inbox = restore_inbox(&store, now_ms());
+    state.inbox.set_hidden(inbox::hidden::load(&store));
     state.freeze_enabled = match store.setting(FREEZE_SETTING) {
         Ok(value) => value.as_deref() == Some("true"),
         Err(e) => {
@@ -368,6 +433,8 @@ pub fn run_with(paths: Paths, opts: DaemonOpts) -> Result<DaemonHandle> {
     );
     ctx.attach_within = opts.attach_within;
     ctx.post_grace = opts.post_grace;
+    ctx.inbox_tick = opts.inbox_tick;
+    ctx.logs = Some(paths.home.join("logs"));
     if let Some(bin) = opts.storage_bin {
         ctx.storage = Storage::on(bin, paths.home.join("logs/storage.log"), &ctx.store);
     }
@@ -386,6 +453,9 @@ pub fn run_with(paths: Paths, opts: DaemonOpts) -> Result<DaemonHandle> {
     }
     spawn(&ctx, pruner);
     spawn(&ctx, cost_refresher);
+    let desktop = paths.desktop_sessions.clone();
+    let github = opts.github;
+    spawn(&ctx, move |c| inbox::worker::run(c, desktop, github));
 
     let serving = Arc::clone(&ctx);
     let accept = thread::spawn(move || serve(listener, serving));
@@ -419,6 +489,10 @@ pub fn run() -> Result<()> {
     let storage_bin = std::env::current_exe()?.parent().map(Path::to_path_buf);
     let opts = DaemonOpts {
         storage_bin,
+        github: Some(vec![
+            "/opt/homebrew/bin/gh".into(),
+            "/usr/local/bin/gh".into(),
+        ]),
         ..DaemonOpts::default()
     };
     let handle = run_with(Paths::from_env()?, opts)?;
@@ -427,17 +501,26 @@ pub fn run() -> Result<()> {
         let mut sig = 0;
         // SAFETY: both pointers are live locals.
         unsafe { libc::sigwait(&signals, &mut sig) };
-        let code = match release_all(&ctx) {
-            Ok(_) => 0,
-            Err(e) => {
-                eprintln!("breatherd: resuming frozen processes on exit failed: {e:#}");
-                1
-            }
-        };
-        std::process::exit(code);
+        std::process::exit(stop_for_exit(&ctx));
     });
     handle.wait();
     Ok(())
+}
+
+/// The exit path on a signal, in `DaemonHandle::shutdown` order plus the release: no new work,
+/// then frozen processes resumed before anything that could stall, then the inbox flushed.
+pub fn stop_for_exit(ctx: &Ctx) -> i32 {
+    ctx.shutdown();
+    let code = match release_all(ctx) {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("breatherd: resuming frozen processes on exit failed: {e:#}");
+            1
+        }
+    };
+    // Queued inbox writes would otherwise die with the process.
+    ctx.flush_inbox();
+    code
 }
 
 fn exit_signals() -> libc::sigset_t {
@@ -468,6 +551,51 @@ pub fn resume_leftovers_once() -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stored(id: &str, pid: Option<i32>, started: Option<i64>, last_ms: i64) -> Session {
+        let ev = breather_proto::inbox::InboxEvent {
+            event: breather_proto::inbox::HookEvent::Stop,
+            session_id: id.into(),
+            cwd: "/w".into(),
+            agent_id: None,
+            notification_type: None,
+            tool_name: None,
+            pid,
+            parent_pid: None,
+            keys: vec![],
+        };
+        let mut s = Session::new(&ev, last_ms);
+        s.pid_started_ms = started;
+        s
+    }
+
+    fn ids(v: &[Session]) -> Vec<&str> {
+        let mut ids: Vec<&str> = v.iter().map(|s| s.id.as_str()).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[test]
+    fn restore_keeps_live_recent_sessions_and_skips_the_pid_filter_on_an_empty_tree() {
+        let now = STALE_MS * 2;
+        let all = || {
+            vec![
+                stored("live", Some(7), Some(70), now),
+                stored("reused", Some(7), Some(71), now),
+                stored("dead", Some(8), Some(80), now),
+                stored("unknown", None, None, now),
+                stored("old", Some(7), Some(70), now - STALE_MS - 1),
+            ]
+        };
+        let alive: Vec<(i32, i64)> = vec![(7, 70), (1, 0)];
+        let (keep, stale) = restorable(all(), now, &alive);
+        assert_eq!(ids(&keep), vec!["live"]);
+        assert_eq!(ids(&stale), vec!["dead", "old", "reused", "unknown"]);
+        // An empty tree is a failed read: only age decides, the next scan judges the pids.
+        let (keep, stale) = restorable(all(), now, &[]);
+        assert_eq!(ids(&keep), vec!["dead", "live", "reused", "unknown"]);
+        assert_eq!(ids(&stale), vec!["old"]);
+    }
 
     #[test]
     fn test_memory_lines() {

@@ -1,7 +1,7 @@
 //! Which Claude sessions used a worktree.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -20,6 +20,7 @@ mod tests_memo;
 mod transcript;
 
 use cache::Cache;
+pub use transcript::iso_ms;
 use transcript::{Transcript, scan_transcript};
 
 /// One Claude session tied to a worktree.
@@ -589,6 +590,23 @@ impl SessionIndex {
             }
         }
     }
+}
+
+/// CLI session id -> title of the Desktop record that ran it; archived and untitled
+/// records are left out. Only records changed since `memo` last saw them are read.
+pub fn desktop_titles(root: &Path, memo: &DesktopMemo) -> HashMap<String, String> {
+    let mut index = SessionIndex::default();
+    index.load_desktop(root, memo);
+    let mut titles = HashMap::new();
+    for d in index.desktop {
+        let Some(title) = d.title.filter(|_| d.archived != Some(true)) else {
+            continue;
+        };
+        for id in d.cli_ids {
+            titles.insert(id, title.clone());
+        }
+    }
+    titles
 }
 
 /// Whether the process exists (`kill(pid, 0)`); EPERM still means it exists.

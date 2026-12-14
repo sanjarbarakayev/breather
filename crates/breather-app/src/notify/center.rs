@@ -16,12 +16,12 @@ use objc2_user_notifications::{
     UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
 
-use super::Note;
+use super::{Click, Note};
 
 /// The delegate runs on whatever queue the system picks, so it holds only a `Send` channel:
 /// the main thread drains it and does all the AppKit and GPUI work.
 pub struct Ivars {
-    clicks: UnboundedSender<String>,
+    clicks: UnboundedSender<Click>,
 }
 
 define_class!(
@@ -56,8 +56,12 @@ define_class!(
             completion: &DynBlock<dyn Fn()>,
         ) {
             let id = response.notification().request().identifier().to_string();
-            if let Some(key) = row_key_of(&id) {
-                let _ = self.ivars().clicks.unbounded_send(key.to_string());
+            if let Some((folder, key)) = target_of(&id) {
+                let click = Click {
+                    folder: folder.to_string(),
+                    row_key: key.to_string(),
+                };
+                let _ = self.ivars().clicks.unbounded_send(click);
             }
             completion.call(());
         }
@@ -65,20 +69,30 @@ define_class!(
 );
 
 impl Delegate {
-    fn new(clicks: UnboundedSender<String>) -> Retained<Delegate> {
+    fn new(clicks: UnboundedSender<Click>) -> Retained<Delegate> {
         let this = Delegate::alloc().set_ivars(Ivars { clicks });
         // SAFETY: NSObject's init takes no arguments.
         unsafe { msg_send![super(this), init] }
     }
 }
 
-/// Request identifiers are `<n>:<row key>`; `n` keeps two notes for one row apart.
-fn identifier(n: u64, row_key: &str) -> String {
-    format!("{n}:{row_key}")
+/// Request identifiers are `<n>:<folder>:<row key>`; `n` keeps two notes for one row apart.
+/// Row keys hold colons themselves, so only the first two are separators.
+fn identifier(n: u64, folder: &str, row_key: &str) -> String {
+    format!("{n}:{folder}:{row_key}")
 }
 
-fn row_key_of(identifier: &str) -> Option<&str> {
-    identifier.split_once(':').map(|(_, key)| key)
+/// Folders a notification can open.
+const FOLDERS: [&str; 3] = ["mac", "inbox", "disk"];
+
+/// An identifier without a known folder predates folders (`<n>:<row key>`): only Mac notified then.
+fn target_of(identifier: &str) -> Option<(&str, &str)> {
+    let (_, rest) = identifier.split_once(':')?;
+    match rest.split_once(':') {
+        Some((folder, key)) if FOLDERS.contains(&folder) => Some((folder, key)),
+        _ if rest.is_empty() || FOLDERS.contains(&rest) => None,
+        _ => Some(("mac", rest)),
+    }
 }
 
 /// The log line for a delivery that failed; nothing when it went through.
@@ -111,7 +125,7 @@ pub struct Center {
 impl Center {
     /// Outside a bundle (tests, `cargo run`) the center has no identity: log and do nothing.
     /// Inside one, asks for permission once; macOS remembers the answer.
-    pub fn start(clicks: UnboundedSender<String>) -> Center {
+    pub fn start(clicks: UnboundedSender<Click>) -> Center {
         if NSBundle::mainBundle().bundleIdentifier().is_none() {
             eprintln!("breather-app: not running from a bundle, notifications are off");
             return Center {
@@ -157,7 +171,7 @@ impl Center {
         content.setTitle(&NSString::from_str(&note.title));
         content.setBody(&NSString::from_str(&note.body));
         let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
-            &NSString::from_str(&identifier(n, &note.row_key)),
+            &NSString::from_str(&identifier(n, note.folder, &note.row_key)),
             &content,
             None,
         );
@@ -175,13 +189,32 @@ impl Center {
 
 #[cfg(test)]
 mod tests {
-    use super::{delivery_failure, first_request_number, identifier, row_key_of};
+    use super::{delivery_failure, first_request_number, identifier, target_of};
 
     #[test]
-    fn identifier_round_trips_row_key() {
-        assert_eq!(row_key_of(&identifier(3, "q:7")), Some("q:7"));
-        assert_eq!(row_key_of(&identifier(1, "overview")), Some("overview"));
-        assert_eq!(row_key_of("garbage"), None);
+    fn identifier_round_trips_folder_and_row_key() {
+        assert_eq!(
+            target_of(&identifier(3, "mac", "q:7")),
+            Some(("mac", "q:7"))
+        );
+        assert_eq!(
+            target_of(&identifier(1, "inbox", "s:abc")),
+            Some(("inbox", "s:abc"))
+        );
+        assert_eq!(
+            target_of(&identifier(1, "mac", "overview")),
+            Some(("mac", "overview"))
+        );
+        assert_eq!(target_of("garbage"), None);
+        assert_eq!(target_of("1:mac"), None);
+    }
+
+    #[test]
+    fn identifier_from_before_folders_opens_mac() {
+        // Notes still in Notification Center from an older build read "<n>:<row key>".
+        assert_eq!(target_of("4:q:7"), Some(("mac", "q:7")));
+        assert_eq!(target_of("4:overview"), Some(("mac", "overview")));
+        assert_eq!(target_of("4:zone:red"), Some(("mac", "zone:red")));
     }
 
     #[test]

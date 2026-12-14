@@ -2,6 +2,7 @@
 //! (bad input, daemon down, a panic) ends in exit 0 with no output, and the command runs as is.
 
 mod context;
+mod inbox;
 mod post;
 mod pre;
 mod session_start;
@@ -32,6 +33,11 @@ enum Event {
     PostToolUse,
     PostToolUseFailure,
     SessionStart,
+    PermissionRequest,
+    Notification,
+    UserPromptSubmit,
+    Stop,
+    SessionEnd,
 }
 
 impl Event {
@@ -41,6 +47,11 @@ impl Event {
             "post-tool-use" => Some(Self::PostToolUse),
             "post-tool-use-failure" => Some(Self::PostToolUseFailure),
             "session-start" => Some(Self::SessionStart),
+            "permission-request" => Some(Self::PermissionRequest),
+            "notification" => Some(Self::Notification),
+            "user-prompt-submit" => Some(Self::UserPromptSubmit),
+            "stop" => Some(Self::Stop),
+            "session-end" => Some(Self::SessionEnd),
             _ => None,
         }
     }
@@ -51,6 +62,11 @@ impl Event {
             Self::PostToolUse => "post-tool-use",
             Self::PostToolUseFailure => "post-tool-use-failure",
             Self::SessionStart => "session-start",
+            Self::PermissionRequest => "permission-request",
+            Self::Notification => "notification",
+            Self::UserPromptSubmit => "user-prompt-submit",
+            Self::Stop => "stop",
+            Self::SessionEnd => "session-end",
         }
     }
 
@@ -60,6 +76,11 @@ impl Event {
             Self::PostToolUse => "PostToolUse",
             Self::PostToolUseFailure => "PostToolUseFailure",
             Self::SessionStart => "SessionStart",
+            Self::PermissionRequest => "PermissionRequest",
+            Self::Notification => "Notification",
+            Self::UserPromptSubmit => "UserPromptSubmit",
+            Self::Stop => "Stop",
+            Self::SessionEnd => "SessionEnd",
         }
     }
 }
@@ -151,16 +172,44 @@ fn read_input() -> Option<Value> {
     value.is_object().then_some(value)
 }
 
-/// `BREATHER_HOOK_RECORD=<dir>` keeps each input for fixtures, minus the transcript path.
+/// The only fields a recorded fixture keeps; anything else, including keys Claude Code adds
+/// later, is dropped. `cwd` is the one path kept.
+const RECORDED: [&str; 13] = [
+    "session_id",
+    "cwd",
+    "hook_event_name",
+    "permission_mode",
+    "tool_name",
+    "tool_use_id",
+    "notification_type",
+    "agent_id",
+    "agent_type",
+    "source",
+    "reason",
+    "stop_hook_active",
+    "is_interrupt",
+];
+
+/// The input as a fixture keeps it: the allowed top-level fields only.
+fn recordable(input: &Value) -> Value {
+    match input.as_object() {
+        Some(map) => Value::Object(
+            map.iter()
+                .filter(|(k, _)| RECORDED.contains(&k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        ),
+        None => Value::Object(serde_json::Map::new()),
+    }
+}
+
+/// `BREATHER_HOOK_RECORD=<dir>` keeps each input for fixtures, only its `RECORDED` fields.
 fn record(event: Event, input: &Value) {
     use std::os::unix::fs::OpenOptionsExt;
     let Some(dir) = std::env::var_os("BREATHER_HOOK_RECORD") else {
         return;
     };
-    let mut kept = input.clone();
-    if let Some(map) = kept.as_object_mut() {
-        map.remove("transcript_path");
-    }
+    let kept = recordable(input);
     let path = PathBuf::from(dir).join(format!("{}-{}.json", event.arg(), now_ms()));
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .write(true)
@@ -181,10 +230,17 @@ fn handle(event: Option<&str>) {
     };
     record(event, &input);
     let env = Env::from_process();
+    inbox::report_call(event, &input, &env);
     let out = match event {
         Event::PreToolUse => pre::pre(&input, &env),
         Event::PostToolUse | Event::PostToolUseFailure => post::post(event, &input, &env),
         Event::SessionStart => session_start::session_start(&env),
+        // Observe only: PermissionRequest output could be read as a decision.
+        Event::PermissionRequest
+        | Event::Notification
+        | Event::UserPromptSubmit
+        | Event::Stop
+        | Event::SessionEnd => None,
     };
     if let Some(out) = out {
         let _ = writeln!(io::stdout().lock(), "{out}");
@@ -195,4 +251,60 @@ fn handle(event: Option<&str>) {
 pub fn main(event: Option<&str>) {
     std::panic::set_hook(Box::new(|_| {}));
     let _ = std::panic::catch_unwind(|| handle(event));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recorded_input_drops_transcript_path_and_private_text() {
+        let input = serde_json::json!({
+            "session_id": "s1",
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "Bash",
+            "transcript_path": "/u/t.jsonl",
+            "prompt": "secret prompt",
+            "message": "secret message",
+            "tool_input": {"command": "cat .env"},
+            "tool_response": {"stdout": "TOKEN=x"},
+        });
+        let kept = recordable(&input);
+        assert_eq!(
+            kept,
+            serde_json::json!({
+                "session_id": "s1",
+                "hook_event_name": "PermissionRequest",
+                "tool_name": "Bash",
+            })
+        );
+    }
+
+    #[test]
+    fn recorded_input_keeps_only_allowed_keys() {
+        let input = serde_json::json!({
+            "session_id": "s1",
+            "cwd": "/w/app",
+            "hook_event_name": "PostToolUseFailure",
+            "permission_mode": "default",
+            "tool_name": "Bash",
+            "tool_use_id": "t1",
+            "notification_type": "permission_prompt",
+            "agent_id": "a1",
+            "agent_type": "Explore",
+            "source": "startup",
+            "reason": "exit",
+            "stop_hook_active": false,
+            "is_interrupt": true,
+            "permission_suggestions": [{"type": "addRules", "rules": [{"ruleContent": "rm -rf x"}]}],
+            "error": "cat: .env: secret",
+            "some_future_key": "anything",
+        });
+        let mut want = input.clone();
+        let map = want.as_object_mut().unwrap();
+        for key in ["permission_suggestions", "error", "some_future_key"] {
+            map.remove(key);
+        }
+        assert_eq!(recordable(&input), want);
+    }
 }

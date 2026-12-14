@@ -53,13 +53,19 @@ fn row(row: &ListRow, selected: bool, c: &Colors, cx: &mut Context<Shell>) -> An
                         .text_size(px(13.5))
                         .font_weight(FontWeight::MEDIUM)
                         .truncate()
-                        .child(theme::text(row.title.clone(), c.text)),
+                        .child(theme::text(
+                            row.title.clone(),
+                            if row.muted { c.text_muted } else { c.text },
+                        )),
                 )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .child(theme::text(row.subtitle.clone(), c.text_muted)),
-                ),
+                // An empty subtitle would still take a line and make the row taller.
+                .when(!row.subtitle.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(px(12.0))
+                            .child(theme::text(row.subtitle.clone(), c.text_muted)),
+                    )
+                }),
         )
         .child(
             div()

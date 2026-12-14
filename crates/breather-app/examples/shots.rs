@@ -3,17 +3,21 @@
 //!
 //! `BREATHER_SHOTS_DATA=hour` (default): 60 minutes of 1 Hz samples with one 3-minute gap.
 //! `BREATHER_SHOTS_DATA=3min`: only the last 3 minutes, as right after an breatherd restart.
+//! `BREATHER_SHOTS_DATA=inbox`: the hour, plus a full Inbox folder; other modes list it empty.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::*;
 #[path = "shots_data/disk.rs"]
 mod disk_data;
+#[path = "shots_data/inbox.rs"]
+mod inbox_data;
 
 use std::sync::Arc;
 
 use breather_app::{
     disk::{model::Space, module::DiskModule},
+    inbox::module::InboxModule,
     machine::{module::MachineModule, source::RealClock},
     shell::Shell,
     testing::fake_breatherd::FakeBreatherd,
@@ -94,6 +98,7 @@ struct Data {
     gap: Option<(i64, i64)>,
     /// Adds a running queue job that went quiet 12 minutes ago.
     stalled: bool,
+    inbox: bool,
 }
 
 impl Data {
@@ -215,12 +220,23 @@ fn answer(req: &Request, data: &Data) -> Option<Response> {
                     entry(3, "playwright", None, now, Some(2)),
                 ],
             },
+            inbox: Default::default(),
         },
         Request::Samples { since_ms } => Response::Samples(data.samples(*since_ms, now)),
         Request::Jobs => Response::Jobs {
             running: Vec::new(),
             recent: recent(now),
         },
+        Request::Inbox => Response::Inbox(if data.inbox {
+            inbox_data::list(now)
+        } else {
+            breather_proto::inbox::InboxList {
+                rows: Vec::new(),
+                seen: Vec::new(),
+                github: Default::default(),
+                hidden_repos: Vec::new(),
+            }
+        }),
         Request::Costs => Response::Costs(vec![CostRow {
             kind: "cargo-build".to_string(),
             project: Some("breather".to_string()),
@@ -260,18 +276,21 @@ fn main() {
             first_ms: now - 3 * MIN,
             gap: None,
             stalled: false,
+            inbox: false,
         },
         Ok("stalled") => Data {
             start_ms: now - 60 * MIN,
             first_ms: now - 60 * MIN,
             gap: None,
             stalled: true,
+            inbox: false,
         },
-        _ => Data {
+        mode => Data {
             start_ms: now - 60 * MIN,
             first_ms: now - 60 * MIN,
             gap: Some((now - 41 * MIN, now - 38 * MIN)),
             stalled: false,
+            inbox: mode == Ok("inbox"),
         },
     };
     let fake = FakeBreatherd::start();
@@ -284,6 +303,10 @@ fn main() {
             gpui_kit::init(cx);
             breather_app::shell::init(cx);
             let machine = MachineModule::start(sock.clone(), cx);
+            let inbox = InboxModule::start(sock.clone(), machine.machine().clone(), cx);
+            // The driver keeps the app in the background, where other windows can cover it
+            // and the shell then never reports it shown; the shots need the list regardless.
+            breather_app::module::Module::shown(&inbox, true, cx);
             let space = Box::new(|| {
                 Some(Space {
                     free: 46_000_000_000,
@@ -291,7 +314,7 @@ fn main() {
                 })
             });
             let disk = DiskModule::start_with(sock, Arc::new(RealClock), space, cx);
-            let modules = breather_app::registry::modules(machine, disk);
+            let modules = breather_app::registry::modules(inbox, machine, disk);
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Breather shots".into()),

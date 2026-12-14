@@ -45,6 +45,8 @@ pub struct ListRow {
     pub subtitle: String,
     pub trailing: String,
     pub tone: Tone,
+    /// Title in muted text too, for a row already dealt with.
+    pub muted: bool,
 }
 
 pub struct Command {
@@ -67,6 +69,9 @@ pub trait Module {
     fn subscribe(&self, _cx: &mut Context<Shell>) -> Option<Subscription> {
         None
     }
+
+    /// The folder became selected in a shown window (`true`), or stopped being either.
+    fn shown(&self, _on: bool, _cx: &mut App) {}
 
     /// The selection moved to `row`: a click, the arrows, the palette or a page link.
     fn row_selected(&self, _row: &str, _cx: &mut App) {}

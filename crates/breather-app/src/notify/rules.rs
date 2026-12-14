@@ -12,7 +12,9 @@ use crate::strings;
 pub struct Note {
     pub title: String,
     pub body: String,
-    /// The Machine row to open when the note is clicked.
+    /// The folder the note's row lives in.
+    pub folder: &'static str,
+    /// The row to open when the note is clicked.
     pub row_key: String,
 }
 
@@ -21,6 +23,8 @@ const DISK_LOW: u64 = 20_000_000_000;
 const DISK_REARM: u64 = 22_000_000_000;
 const LONG_WAIT_MS: u64 = 10 * 60_000;
 /// Zones have no hysteresis, so the red note re-arms only after this long out of red.
+/// A permission prompt left unanswered this long is worth a banner.
+const PERMISSION_NOTE_MS: i64 = 2 * 60_000;
 const RED_REARM_MS: i64 = 2 * 60_000;
 
 #[derive(Debug)]
@@ -29,6 +33,9 @@ pub struct Notifier {
     waited: HashSet<u64>,
     /// Queue jobs currently stalled, delivered or swallowed by quiet hours.
     stalled: HashSet<u64>,
+    /// Permission waits as `"{key}@{since_ms}"`, delivered or swallowed; a new ask in the same
+    /// session has a new `since_ms` and so notifies again.
+    asked: HashSet<String>,
     disk_armed: bool,
     red_armed: bool,
     /// When the zone last left red, while the red note is disarmed.
@@ -46,6 +53,7 @@ impl Notifier {
         Notifier {
             waited: HashSet::new(),
             stalled: HashSet::new(),
+            asked: HashSet::new(),
             disk_armed: true,
             red_armed: true,
             left_red_ms: None,
@@ -60,6 +68,11 @@ impl Notifier {
             }
         }
         self.stalled = m.stalled_jobs().iter().map(|j| j.id).collect();
+        for p in &m.inbox().permissions {
+            if m.now_ms() - p.since_ms >= PERMISSION_NOTE_MS {
+                self.asked.insert(ask_id(&p.key, p.since_ms));
+            }
+        }
         self.update_disk(m);
         self.update_red(m);
     }
@@ -140,6 +153,30 @@ impl Notifier {
                 ));
             }
         }
+        for p in &next.inbox().permissions {
+            let due = next.now_ms() - p.since_ms >= PERMISSION_NOTE_MS;
+            if due && self.asked.insert(ask_id(&p.key, p.since_ms)) {
+                let tool = p.tool.as_deref().unwrap_or(strings::SUB_PERMISSION_ANY);
+                notes.push(Note {
+                    title: strings::NOTE_PERMISSION_TITLE.to_string(),
+                    body: strings::NOTE_PERMISSION_BODY
+                        .replace("{title}", &p.title)
+                        .replace("{tool}", tool),
+                    folder: "inbox",
+                    row_key: p.key.clone(),
+                });
+            }
+        }
+        // Ids are kept while the link is down, so a reconnect does not repeat a note.
+        if next.connected() {
+            let live: HashSet<String> = next
+                .inbox()
+                .permissions
+                .iter()
+                .map(|p| ask_id(&p.key, p.since_ms))
+                .collect();
+            self.asked.retain(|id| live.contains(id));
+        }
         // A resumed job leaves the set, so stalling again notifies again; a dropped link
         // empties the view, so keep the ids then.
         if next.connected() {
@@ -164,6 +201,10 @@ impl Notifier {
     }
 }
 
+fn ask_id(key: &str, since_ms: i64) -> String {
+    format!("{key}@{since_ms}")
+}
+
 fn is_quiet(hour: u8) -> bool {
     !(10..19).contains(&hour)
 }
@@ -172,6 +213,7 @@ fn note(title: &str, body: String, row: RowId) -> Note {
     Note {
         title: title.to_string(),
         body,
+        folder: "mac",
         row_key: key(&row),
     }
 }
@@ -193,6 +235,7 @@ pub fn local_hour() -> u8 {
 mod tests {
     use std::sync::Arc;
 
+    use breather_proto::inbox::{InboxSummary, PermissionWait};
     use breather_proto::{Pressure, QueueEntry, QueueView, RunContext, Sample, Zone};
 
     use super::Notifier;
@@ -251,6 +294,7 @@ mod tests {
             recent: Vec::new(),
             costs: Vec::new(),
             freeze_enabled: None,
+            inbox: Default::default(),
             link: Link::Connected,
         };
         MachineModel::new(&snap, now_ms)
@@ -322,6 +366,7 @@ mod tests {
             recent: Vec::new(),
             costs: Vec::new(),
             freeze_enabled: None,
+            inbox: Default::default(),
             link: Link::Connected,
         };
         let mut e = waiting(7);
@@ -421,6 +466,7 @@ mod tests {
             recent: Vec::new(),
             costs: Vec::new(),
             freeze_enabled: None,
+            inbox: Default::default(),
             link: Link::Disconnected {
                 last_ok_ms: None,
                 retry_in: std::time::Duration::ZERO,
@@ -452,5 +498,106 @@ mod tests {
         n.baseline(&seed);
         let same = model(Zone::Green, 15 * GB, &[7], 13 * MIN);
         assert!(n.step(&seed, &same, 12).is_empty());
+    }
+
+    const T0: i64 = 1_000_000;
+
+    fn wait(key: &str, since_ms: i64) -> PermissionWait {
+        PermissionWait {
+            key: key.to_string(),
+            since_ms,
+            title: "breather".to_string(),
+            tool: Some("Bash".to_string()),
+        }
+    }
+
+    /// A connected model at `now_ms` with the given permission waits.
+    fn with_waits(now_ms: i64, waits: Vec<PermissionWait>) -> MachineModel {
+        let snap = Snapshot {
+            samples: vec![sample(Zone::Green, 100 * GB)].into(),
+            jobs: Vec::new(),
+            queue: QueueView::default(),
+            recent: Vec::new(),
+            costs: Vec::new(),
+            freeze_enabled: None,
+            inbox: InboxSummary {
+                action: waits.len() as u32,
+                permissions: waits,
+            },
+            link: Link::Connected,
+        };
+        MachineModel::new(&snap, now_ms)
+    }
+
+    #[test]
+    fn permission_waiting_two_minutes_notifies_once() {
+        let mut n = Notifier::new();
+        let early = with_waits(T0 + MIN, vec![wait("s:a", T0)]);
+        assert!(n.step(&early, &early, 12).is_empty());
+        let due = with_waits(T0 + 2 * MIN, vec![wait("s:a", T0)]);
+        let notes = n.step(&early, &due, 12);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].title, crate::strings::NOTE_PERMISSION_TITLE);
+        assert_eq!(notes[0].body, "breather: Bash");
+        assert_eq!(
+            (notes[0].folder, notes[0].row_key.as_str()),
+            ("inbox", "s:a")
+        );
+        let later = with_waits(T0 + 3 * MIN, vec![wait("s:a", T0)]);
+        assert!(n.step(&due, &later, 12).is_empty());
+        let mut anon = wait("s:b", T0);
+        anon.tool = None;
+        let any = with_waits(T0 + 3 * MIN, vec![anon]);
+        let notes = n.step(&later, &any, 12);
+        assert_eq!(
+            notes[0].body,
+            format!("breather: {}", crate::strings::SUB_PERMISSION_ANY)
+        );
+    }
+
+    #[test]
+    fn a_new_permission_in_the_same_session_notifies_again() {
+        let mut n = Notifier::new();
+        let first = with_waits(T0 + 2 * MIN, vec![wait("s:a", T0)]);
+        assert_eq!(n.step(&first, &first, 12).len(), 1);
+        // Answered, then asked again: same key, a new `since`.
+        let gone = with_waits(T0 + 3 * MIN, Vec::new());
+        assert!(n.step(&first, &gone, 12).is_empty());
+        let again = with_waits(T0 + 6 * MIN, vec![wait("s:a", T0 + 5 * MIN)]);
+        assert!(n.step(&gone, &again, 12).is_empty());
+        let due = with_waits(T0 + 7 * MIN, vec![wait("s:a", T0 + 5 * MIN)]);
+        assert_eq!(n.step(&again, &due, 12).len(), 1);
+    }
+
+    #[test]
+    fn permission_in_quiet_hours_is_never_delivered_later() {
+        let mut n = Notifier::new();
+        let early = with_waits(T0 + MIN, vec![wait("s:a", T0)]);
+        let due = with_waits(T0 + 2 * MIN, vec![wait("s:a", T0)]);
+        assert!(n.step(&early, &due, 23).is_empty());
+        let later = with_waits(T0 + 600 * MIN, vec![wait("s:a", T0)]);
+        assert!(n.step(&due, &later, 10).is_empty());
+    }
+
+    #[test]
+    fn permission_already_waiting_at_baseline_is_silent() {
+        let mut n = Notifier::new();
+        let live = with_waits(T0 + 5 * MIN, vec![wait("s:a", T0)]);
+        assert!(n.step(&offline(), &live, 12).is_empty());
+        assert!(n.step(&live, &live, 12).is_empty());
+        let mut seeded = Notifier::new();
+        seeded.baseline(&live);
+        assert!(seeded.step(&live, &live, 12).is_empty());
+        // A wait that starts after the baseline is still a transition.
+        let fresh = with_waits(
+            T0 + 8 * MIN,
+            vec![wait("s:a", T0), wait("s:c", T0 + 7 * MIN)],
+        );
+        assert!(seeded.step(&live, &fresh, 12).is_empty());
+        let due = with_waits(
+            T0 + 9 * MIN,
+            vec![wait("s:a", T0), wait("s:c", T0 + 7 * MIN)],
+        );
+        assert_eq!(seeded.step(&fresh, &due, 12).len(), 1);
     }
 }

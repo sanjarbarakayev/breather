@@ -476,6 +476,7 @@ fn daemon_admits_from_test_memory_and_shuts_down() {
         db: dir.path().join("breatherd.db"),
         heavy: dir.path().join("heavy.toml"),
         sessions: dir.path().join("sessions"),
+        desktop_sessions: dir.path().join("desktop"),
     };
     let sock = paths.sock.clone();
     let opts = DaemonOpts {

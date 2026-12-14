@@ -42,6 +42,7 @@ pub struct LocalStamp {
     pub day: u32,
     pub hour: u32,
     pub minute: u32,
+    pub second: u32,
 }
 
 /// `ms` in the Mac's time zone; `None` if the C library cannot convert it.
@@ -60,6 +61,14 @@ pub fn local(ms: i64) -> Option<LocalStamp> {
         day: u32::try_from(tm.tm_mday).ok()?,
         hour: u32::try_from(tm.tm_hour).ok()?,
         minute: u32::try_from(tm.tm_min).ok()?,
+        second: u32::try_from(tm.tm_sec).ok()?,
+    })
+}
+
+/// Local wall-clock time of `ms`, "14:32:30"; empty if it cannot be converted.
+pub fn clock(ms: i64) -> String {
+    local(ms).map_or_else(String::new, |t| {
+        format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second)
     })
 }
 
@@ -108,7 +117,7 @@ pub fn truncate(s: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{disk_gb, duration, gb, signed_size, size, truncate, when};
+    use super::{clock, disk_gb, duration, gb, local, signed_size, size, truncate, when};
 
     #[test]
     fn disk_sizes() {
@@ -129,6 +138,15 @@ mod tests {
             crate::strings::MONTHS.iter().any(|m| old.starts_with(m)),
             "{old}"
         );
+    }
+
+    #[test]
+    fn clock_shows_the_local_time_to_the_second() {
+        let ms = 1_765_000_045_678;
+        let t = local(ms).unwrap();
+        let want = format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second);
+        assert_eq!(clock(ms), want);
+        assert_eq!(i64::from(t.second), (ms / 1000) % 60);
     }
 
     #[test]

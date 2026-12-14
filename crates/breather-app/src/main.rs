@@ -1,7 +1,8 @@
 use gpui_kit::*;
 
 use breather_app::{
-    bench::BenchView, disk::module::DiskModule, machine::module::MachineModule, shell::Shell,
+    bench::BenchView, disk::module::DiskModule, inbox::module::InboxModule,
+    machine::module::MachineModule, shell::Shell,
 };
 
 struct Root {
@@ -67,19 +68,21 @@ fn main() {
                 .detach_and_log_err(cx);
             } else {
                 // No HOME means no socket path: Machine then only shows the disconnected banner.
-                let (machine, disk) = match breather::client::socket_path() {
-                    Ok(sock) => (
-                        MachineModule::start(sock.clone(), cx),
-                        DiskModule::start(sock, cx),
-                    ),
-                    Err(_) => (
-                        MachineModule::disconnected(cx),
-                        DiskModule::disconnected(cx),
-                    ),
+                let (inbox, machine, disk) = match breather::client::socket_path() {
+                    Ok(sock) => {
+                        let machine = MachineModule::start(sock.clone(), cx);
+                        let inbox = InboxModule::start(sock.clone(), machine.machine().clone(), cx);
+                        (inbox, machine, DiskModule::start(sock, cx))
+                    }
+                    Err(_) => {
+                        let machine = MachineModule::disconnected(cx);
+                        let inbox = InboxModule::disconnected(machine.machine().clone(), cx);
+                        (inbox, machine, DiskModule::disconnected(cx))
+                    }
                 };
                 let handle = machine.machine().clone();
                 let notifications = breather_app::notify::init(cx);
-                let modules = breather_app::registry::modules(machine, disk);
+                let modules = breather_app::registry::modules(inbox, machine, disk);
                 breather_app::menubar::init(cx);
                 let opened =
                     gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| Shell::new(modules)));

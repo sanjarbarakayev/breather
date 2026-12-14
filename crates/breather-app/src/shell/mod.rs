@@ -238,18 +238,43 @@ impl Shell {
     }
 
     fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
-        self.visible = visible;
+        let was = std::mem::replace(&mut self.visible, visible);
+        if was != visible {
+            self.tell_shown(visible, cx);
+        }
         if visible && std::mem::take(&mut self.stale) {
             cx.notify();
         }
     }
 
+    /// Tells the selected folder's module it is now in view, or no longer.
+    fn tell_shown(&self, on: bool, cx: &mut Context<Self>) {
+        if let Some(module) = self.current_module() {
+            module.shown(on, cx);
+        }
+    }
+
     fn select_folder(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.modules.len() && ix != self.folder {
+            if self.visible {
+                self.tell_shown(false, cx);
+            }
             self.folder = ix;
             self.row = None;
+            if self.visible {
+                self.tell_shown(true, cx);
+            }
         }
         cx.notify();
+    }
+
+    /// Selects the folder with `folder_id`; false when no such folder is registered.
+    pub fn show_folder(&mut self, folder_id: &str, cx: &mut Context<Self>) -> bool {
+        let Some(at) = self.folders().iter().position(|(_, f)| f.id == folder_id) else {
+            return false;
+        };
+        self.select_folder(at, cx);
+        true
     }
 
     /// Shows `key` in the folder with `folder_id`; false when no such folder is registered.
@@ -305,6 +330,9 @@ impl Shell {
                 .iter()
                 .filter_map(|m| m.subscribe(cx))
                 .collect();
+            if self.visible {
+                self.tell_shown(true, cx);
+            }
         }
         let handle = self.focus.get_or_insert_with(|| cx.focus_handle()).clone();
         if self.overlay.is_none() && window.focused(cx).is_none() {

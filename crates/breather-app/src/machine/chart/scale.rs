@@ -137,6 +137,18 @@ pub fn nearest(runs: &[Vec<(i64, f32)>], ts: i64, max_ms: i64) -> Option<(usize,
         .map(|(_, r, i)| (r, i))
 }
 
+/// The point under a pointer at `x` (0..1) of `frame`, resolved anew for each frame so a
+/// still pointer stays on the same settled point while the window slides.
+pub fn hovered(
+    runs: &[Vec<(i64, f32)>],
+    frame: &Frame,
+    x: f32,
+    max_ms: i64,
+) -> Option<(usize, usize)> {
+    let at = frame.t0 + (x.clamp(0.0, 1.0) * (frame.t1 - frame.t0) as f32) as i64;
+    nearest(runs, at, max_ms)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +238,23 @@ mod tests {
         assert_eq!(g.rules, [10.0, 23.0]);
         assert_eq!(g.ticks, [0]);
         assert_eq!(gutter(&[0.0, 70.0], &[], 13.0).ticks, [0, 1]);
+    }
+
+    #[test]
+    fn a_still_pointer_keeps_its_point_as_time_passes() {
+        let runs = vec![
+            (0..120)
+                .map(|i| (NOW - WINDOW_MS + i * BUCKET_MS + BUCKET_MS / 2, i as f32))
+                .collect::<Vec<_>>(),
+        ];
+        // x on point 72 (a bucket middle) at NOW: it stays the hovered point for 15 s.
+        let x = (72 * BUCKET_MS + BUCKET_MS / 2) as f32 / WINDOW_MS as f32;
+        let at = |now: i64| hovered(&runs, &Frame::hour(now, 0.0, 1.0), x, BUCKET_MS);
+        let first = at(NOW);
+        assert_eq!(first, Some((0, 72)));
+        // The frame moves every second; the point under a still pointer must not.
+        assert_eq!(at(NOW + 1_000), first);
+        assert_eq!(at(NOW + 2_000), first);
     }
 
     #[test]

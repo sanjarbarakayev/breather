@@ -49,7 +49,7 @@ struct OriginNames {
     shell: &'static [&'static str],
 }
 
-fn ancestors<'a>(
+pub(crate) fn ancestors<'a>(
     start: &'a Proc,
     by_pid: &'a HashMap<i32, &'a Proc>,
 ) -> impl Iterator<Item = &'a Proc> {

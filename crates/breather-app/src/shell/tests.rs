@@ -24,6 +24,7 @@ struct Stub {
     pinned: bool,
     order: Rc<RefCell<Vec<&'static str>>>,
     ran: Rc<Cell<u32>>,
+    shown: Rc<RefCell<Vec<(&'static str, bool)>>>,
 }
 
 impl Stub {
@@ -35,6 +36,7 @@ impl Stub {
             pinned: false,
             order: Rc::new(RefCell::new(vec!["a", "b", "c"])),
             ran: Rc::new(Cell::new(0)),
+            shown: Rc::new(RefCell::new(Vec::new())),
         }
     }
 }
@@ -64,12 +66,17 @@ impl Module for Stub {
                 subtitle: String::new(),
                 trailing: String::new(),
                 tone: Tone::Normal,
+                muted: false,
             })
             .collect()
     }
 
     fn detail(&self, row: &str, _: &mut Window, _: &mut App) -> AnyElement {
         Label::new(format!("{}:{row}", self.id)).into_any_element()
+    }
+
+    fn shown(&self, on: bool, _: &mut App) {
+        self.shown.borrow_mut().push((self.id, on));
     }
 
     fn commands(&self) -> Vec<Command> {
@@ -304,4 +311,41 @@ fn show_row_selects_folder_and_row_by_id(cx: &mut TestAppContext) {
         assert_eq!(shell.read(cx).selected_folder(), 1);
         assert_eq!(shell.read(cx).selected_row().as_deref(), Some("c"));
     });
+}
+
+#[gpui_kit::test]
+fn shown_follows_folder_and_visibility(cx: &mut TestAppContext) {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let stub = |id, label, icon| {
+        let mut s = Stub::new(id, label, icon);
+        s.shown = log.clone();
+        Box::new(s) as Box<dyn Module>
+    };
+    let modules = vec![stub("one", "First", "F"), stub("two", "Second", "S")];
+    let (window, shell) = open(cx, 1200.0, modules);
+    assert_eq!(
+        *log.borrow(),
+        [("one", true)],
+        "the first frame shows the default folder"
+    );
+
+    log.borrow_mut().clear();
+    press(cx, window, "cmd-2");
+    assert_eq!(*log.borrow(), [("one", false), ("two", true)]);
+
+    log.borrow_mut().clear();
+    press(cx, window, "cmd-2");
+    cx.update(|cx| shell.update(cx, |s, cx| s.set_visible(false, cx)));
+    assert_eq!(
+        *log.borrow(),
+        [("two", false)],
+        "reselecting is not a change"
+    );
+
+    log.borrow_mut().clear();
+    press(cx, window, "cmd-1");
+    assert!(log.borrow().is_empty(), "a hidden window shows nothing");
+    cx.update(|cx| shell.update(cx, |s, cx| s.set_visible(true, cx)));
+    cx.update(|cx| shell.update(cx, |s, cx| s.set_visible(true, cx)));
+    assert_eq!(*log.borrow(), [("one", true)]);
 }

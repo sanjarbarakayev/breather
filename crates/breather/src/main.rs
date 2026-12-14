@@ -55,12 +55,36 @@ enum Cmd {
         #[arg(value_enum)]
         state: Option<Switch>,
     },
-    /// Claude Code hook entry point: pre-tool-use, post-tool-use or session-start
+    /// Claude Code hook entry point, one argument per hook event (pre-tool-use, stop, ...)
     Hook { event: String },
     /// Disk upkeep: with no verb, the last report breatherd holds
     Storage {
         #[command(subcommand)]
         verb: Option<StorageVerb>,
+    },
+    /// The Inbox of Claude sessions and PRs: with no verb, what waits on you
+    Inbox {
+        #[command(subcommand)]
+        verb: Option<InboxVerb>,
+    },
+}
+
+#[derive(Subcommand)]
+enum InboxVerb {
+    /// Show the hook shape recorder, or switch it on or off (field names only, off by default)
+    Record {
+        #[arg(value_enum)]
+        state: Option<Switch>,
+    },
+    /// Leave a GitHub repo's PRs out of the Inbox; nothing changes on GitHub
+    Hide {
+        /// owner/name
+        repo: String,
+    },
+    /// Show a hidden repo's PRs in the Inbox again
+    Unhide {
+        /// owner/name
+        repo: String,
     },
 }
 
@@ -146,6 +170,14 @@ fn unexpected(resp: Response) -> ClientError {
     }
 }
 
+fn hide_repo(sock: &std::path::Path, repo: String, hidden: bool) -> Result<String, ClientError> {
+    let text = render::inbox_hide(&repo, hidden);
+    match client::request(sock, &Request::InboxHideRepo { repo, hidden })? {
+        Response::Done(_) => Ok(text),
+        other => Err(unexpected(other)),
+    }
+}
+
 fn queue(sock: &std::path::Path) -> Result<QueueView, ClientError> {
     match client::request(sock, &Request::Queue)? {
         Response::Queue(view) => Ok(view),
@@ -169,11 +201,13 @@ fn query(cmd: Cmd) -> Result<String, ClientError> {
                 sample: Some(s),
                 jobs,
                 queue,
+                ..
             } => Ok(render::status(&s, &jobs, &queue, now)),
             Response::Status {
                 sample: None,
                 jobs,
                 queue,
+                ..
             } => Ok(render::no_sample(&jobs, &queue, now)),
             other => Err(unexpected(other)),
         },
@@ -199,6 +233,25 @@ fn query(cmd: Cmd) -> Result<String, ClientError> {
                 other => Err(unexpected(other)),
             }
         }
+        Cmd::Inbox { verb: None } => match client::request(&sock, &Request::Inbox)? {
+            Response::Inbox(list) => Ok(render::inbox(&list, now)),
+            other => Err(unexpected(other)),
+        },
+        Cmd::Inbox {
+            verb: Some(InboxVerb::Record { state }),
+        } => {
+            let enabled = state.map(|s| matches!(s, Switch::On));
+            match client::request(&sock, &Request::InboxRecord { enabled })? {
+                Response::InboxRecord { enabled } => Ok(render::inbox_record(enabled)),
+                other => Err(unexpected(other)),
+            }
+        }
+        Cmd::Inbox {
+            verb: Some(InboxVerb::Hide { repo }),
+        } => hide_repo(&sock, repo, true),
+        Cmd::Inbox {
+            verb: Some(InboxVerb::Unhide { repo }),
+        } => hide_repo(&sock, repo, false),
         Cmd::Run { .. } | Cmd::Hook { .. } | Cmd::Storage { .. } => {
             unreachable!("handled in main")
         }

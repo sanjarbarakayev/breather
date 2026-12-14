@@ -1,0 +1,12 @@
+{
+  "session_id": "2b4bf5ce-6cc7-463d-a154-0b0f1c9a24ac",
+  "transcript_path": "/Users/dev/.claude/projects/-Users-dev-dev-breather/2b4bf5ce-6cc7-463d-a154-0b0f1c9a24ac.jsonl",
+  "cwd": "/Users/dev/dev/breather",
+  "permission_mode": "default",
+  "hook_event_name": "PostToolUseFailure",
+  "tool_name": "Read",
+  "tool_input": { "file_path": "/Users/dev/dev/breather/missing.txt" },
+  "tool_use_id": "toolu_01ABC123def456ghi790",
+  "error": "File does not exist",
+  "is_interrupt": false
+}

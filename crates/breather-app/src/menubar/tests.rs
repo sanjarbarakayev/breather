@@ -20,6 +20,7 @@ fn snap() -> Snapshot {
         recent: Vec::new(),
         costs: Vec::new(),
         freeze_enabled: None,
+        inbox: Default::default(),
         link: Link::Connected,
     }
 }
@@ -206,6 +207,7 @@ mod clicks {
     use gpui_kit::{AppContext, Entity, TestAppContext};
 
     use super::{entry, job, sample, snap};
+    use crate::inbox::module::InboxModule;
     use crate::machine::module::{Confirm, Machine, MachineModule};
     use crate::machine::source::{Action, Event};
     use crate::menubar::status_item::Click;
@@ -239,7 +241,10 @@ mod clicks {
                 .unbounded_send(Event::Snapshot(s))
                 .expect("the app listens");
             cx.run_until_parked();
-            let shell = cx.update(|cx| cx.new(|_| Shell::new(vec![Box::new(module)])));
+            let shell = cx.update(|cx| {
+                let inbox = InboxModule::disconnected(machine.clone(), cx);
+                cx.new(|_| Shell::new(vec![Box::new(inbox), Box::new(module)]))
+            });
             Rig {
                 machine,
                 shell,
@@ -297,6 +302,28 @@ mod clicks {
     }
 
     #[gpui_kit::test]
+    fn inbox_item_opens_the_inbox_folder(cx: &mut TestAppContext) {
+        let rig = Rig::new(cx);
+        rig.click(cx, Click::Open);
+        cx.update(|cx| {
+            rig.shell
+                .update(cx, |s, cx| s.show_row("mac", "q:7".into(), cx))
+        });
+        assert_eq!(
+            cx.update(|cx| rig.shell.read(cx).selected_folder_id()),
+            Some("mac")
+        );
+        rig.click(cx, Click::Inbox);
+        assert_eq!(
+            cx.update(|cx| rig.shell.read(cx).selected_folder_id()),
+            Some("inbox")
+        );
+        assert_eq!(rig.opened.get(), 2);
+        assert_eq!(Click::decode(&Click::Inbox.encode()), Some(Click::Inbox));
+        assert_eq!(rig.actions.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    #[gpui_kit::test]
     fn open_shows_the_window_and_quit_quits(cx: &mut TestAppContext) {
         let rig = Rig::new(cx);
         rig.click(cx, Click::Open);
@@ -320,4 +347,29 @@ fn a_stalled_queue_job_counts_with_the_waiting_ones() {
     let menu = menu_model(&m);
     assert_eq!(menu.title, "0 / 1");
     assert_eq!(m.badge(), Some(1));
+}
+
+#[test]
+fn inbox_action_rows_join_the_waiting_count() {
+    let mut s = snap();
+    s.samples = vec![sample(Zone::Green)].into();
+    s.inbox.action = 2;
+    let m = menu_model(&model(&s));
+    assert_eq!(m.title, "0 / 2", "shown with no jobs at all");
+    assert_eq!(m.inbox, Some(2));
+    s.queue.running = vec![entry(1, "build", Some(0))];
+    s.queue.waiting = vec![entry(2, "tsc", None)];
+    let m = menu_model(&model(&s));
+    assert_eq!(m.title, "1 / 3");
+    assert_eq!(m.jobs.len(), 2, "the inbox is not a job");
+}
+
+#[test]
+fn your_turn_never_reaches_the_menubar() {
+    // breatherd leaves "your turn" rows out of `action`, so a clean summary changes nothing.
+    let mut s = snap();
+    s.samples = vec![sample(Zone::Green)].into();
+    s.queue.running = vec![entry(1, "build", Some(0))];
+    let m = menu_model(&model(&s));
+    assert_eq!((m.title.as_str(), m.inbox), ("1 / 0", None));
 }

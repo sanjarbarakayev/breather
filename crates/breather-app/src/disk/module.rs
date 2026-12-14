@@ -101,6 +101,7 @@ impl DiskState {
                 subtitle: r.subtitle,
                 trailing: r.trailing,
                 tone: r.tone,
+                muted: false,
             })
             .collect()
     }

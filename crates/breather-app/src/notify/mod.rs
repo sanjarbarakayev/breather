@@ -16,10 +16,17 @@ use crate::shell::Shell;
 use center::Center;
 pub use rules::{Note, Notifier, local_hour};
 
+/// A clicked note: the folder and row it points at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Click {
+    pub folder: String,
+    pub row_key: String,
+}
+
 /// The notification center and the clicks it has received so far.
 pub struct Notifications {
     center: Center,
-    clicks: UnboundedReceiver<String>,
+    clicks: UnboundedReceiver<Click>,
 }
 
 /// Registers the delegate. Call at launch, before the first window, so a click that launched
@@ -47,10 +54,10 @@ pub fn install(
     };
     // The delegate may run off the main thread; its clicks wake this task on it.
     cx.spawn(async move |cx| {
-        while let Some(row_key) = clicks.next().await {
+        while let Some(Click { folder, row_key }) = clicks.next().await {
             cx.update(|cx| {
                 shell.update(cx, |s, cx| {
-                    s.show_row("mac", row_key, cx);
+                    s.show_row(&folder, row_key, cx);
                 });
                 let _ = window.update(cx, |_, window, cx| app_window::show(window, cx));
             });

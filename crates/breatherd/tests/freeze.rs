@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use breather_proto::{JobRef, Request, Response};
-use breatherd::daemon::{DaemonOpts, run_with};
+use breatherd::daemon::{DaemonOpts, run_with, stop_for_exit};
 use breatherd::freeze::Action;
 use breatherd::freeze::apply::{apply, release_all, resume_leftovers};
 use breatherd::log::RateLimitedLog;
@@ -37,6 +37,7 @@ fn leftover_frozen_resumed_on_start() {
         db: dir.path().join("breatherd.db"),
         heavy: dir.path().join("heavy.toml"),
         sessions: dir.path().join("sessions"),
+        desktop_sessions: dir.path().join("desktop"),
     };
     {
         let store = Store::open(&paths.db).unwrap();
@@ -239,6 +240,7 @@ fn freezing_setting_survives_a_restart() {
         db: d.join("breatherd.db"),
         heavy: d.join("heavy.toml"),
         sessions: d.join("sessions"),
+        desktop_sessions: d.join("desktop"),
     };
     Store::open(&dir.path().join("breatherd.db"))
         .unwrap()
@@ -426,4 +428,18 @@ fn freezing_is_refused_once_shutdown_began() {
     assert!(!kid.stopped());
     assert!(srv.store.frozen().unwrap().is_empty());
     assert!(srv.hub.lock().frozen.rows().is_empty());
+}
+
+#[test]
+fn exit_on_a_signal_stops_taking_work_and_resumes_frozen_processes() {
+    let srv = start(Duration::from_secs(1));
+    let kid = Kid::spawn("sleep", &["30"]);
+    kid.signal(libc::SIGSTOP);
+    srv.store
+        .add_frozen(&[row(kid.pid(), kid.started(), kid.pid())])
+        .unwrap();
+    assert_eq!(stop_for_exit(&srv.ctx), 0);
+    assert!(srv.ctx.stopping());
+    assert!(!kid.stopped());
+    assert!(srv.store.frozen().unwrap().is_empty());
 }

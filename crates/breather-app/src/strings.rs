@@ -92,6 +92,37 @@ pub const NOTE_STALL_BODY: &str = "{kind}: {reason}";
 pub const NOTE_DISK_TITLE: &str = "Low disk space";
 pub const NOTE_DISK_BODY: &str = "Free space dropped below 20 GB";
 
+// ---- Inbox --------------------------------------------------------------------
+
+pub const FOLDER_INBOX: &str = "Inbox";
+pub const SEC_PERMISSION: &str = "Waiting for permission";
+pub const SEC_ASKS: &str = "Asking a question";
+pub const SEC_GITHUB: &str = "GitHub";
+pub const SEEN: &str = "Seen";
+pub const SEC_SEEN: &str = "Seen";
+pub const SEEN_MARK: &str = "Mark as seen";
+pub const SEEN_NOTE: &str = "A row moves back up when its state changes";
+pub const SUB_PERMISSION: &str = "Permission for {tool}";
+pub const SUB_PERMISSION_ANY: &str = "Asking for permission";
+pub const MENU_INBOX: &str = "Inbox: {n}";
+pub const NOTE_PERMISSION_TITLE: &str = "Waiting for permission";
+pub const NOTE_PERMISSION_BODY: &str = "{title}: {tool}";
+pub const SUB_ASKS: &str = "Waiting for an answer";
+pub const PR_REVIEW: &str = "Review requested";
+pub const PR_CHANGES: &str = "Changes requested";
+pub const OPEN_PR: &str = "Open PR";
+pub const HIDE_REPO: &str = "Hide repo";
+pub const HIDDEN_REPOS: &str = "Hidden repos";
+pub const HIDDEN_NOTE: &str =
+    "PRs from these repos are not shown in the Inbox. Nothing changes on GitHub";
+pub const UNHIDE_REPO: &str = "Restore";
+pub const GITHUB_OFF: &str = "GitHub not connected";
+pub const GITHUB_OFF_SUB: &str = "gh not found or not signed in";
+pub const INBOX_EMPTY: &str = "Nothing is waiting for you right now";
+pub const D_PROJECT: &str = "Project";
+pub const D_SINCE: &str = "Since";
+pub const UNIT_HOUR: &str = "h";
+
 // ---- Disk ---------------------------------------------------------------------
 
 pub const FOLDER_DISK: &str = "Disk";
@@ -426,6 +457,37 @@ pub(crate) const ALL: &[&str] = &[
 ];
 
 #[cfg(test)]
+pub(crate) const INBOX_ALL: &[&str] = &[
+    FOLDER_INBOX,
+    SEC_PERMISSION,
+    SEC_ASKS,
+    SEC_GITHUB,
+    SEEN,
+    SEC_SEEN,
+    SEEN_MARK,
+    SEEN_NOTE,
+    SUB_PERMISSION,
+    SUB_PERMISSION_ANY,
+    MENU_INBOX,
+    NOTE_PERMISSION_TITLE,
+    NOTE_PERMISSION_BODY,
+    SUB_ASKS,
+    PR_REVIEW,
+    PR_CHANGES,
+    OPEN_PR,
+    HIDE_REPO,
+    HIDDEN_REPOS,
+    HIDDEN_NOTE,
+    UNHIDE_REPO,
+    GITHUB_OFF,
+    GITHUB_OFF_SUB,
+    INBOX_EMPTY,
+    D_PROJECT,
+    D_SINCE,
+    UNIT_HOUR,
+];
+
+#[cfg(test)]
 pub(crate) const DISK_ALL: &[&str] = &[
     FOLDER_DISK,
     SEC_DECIDE,
@@ -586,7 +648,7 @@ pub(crate) fn plain_english(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALL, DISK_ALL, more_jobs, plain_english};
+    use super::{ALL, DISK_ALL, INBOX_ALL, more_jobs, plain_english};
 
     #[test]
     fn more_jobs_line() {
@@ -595,7 +657,7 @@ mod tests {
 
     #[test]
     fn strings_are_plain_english() {
-        for s in ALL.iter().chain(DISK_ALL) {
+        for s in ALL.iter().chain(DISK_ALL).chain(INBOX_ALL) {
             assert!(!s.is_empty());
             assert!(plain_english(s), "{s:?} has non-English characters");
         }

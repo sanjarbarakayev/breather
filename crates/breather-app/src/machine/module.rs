@@ -127,6 +127,7 @@ fn offline() -> Snapshot {
         recent: Vec::new(),
         costs: Vec::new(),
         freeze_enabled: None,
+        inbox: Default::default(),
         link: Link::Disconnected {
             last_ok_ms: None,
             retry_in: Duration::ZERO,
@@ -660,6 +661,7 @@ impl Module for MachineModule {
                 subtitle: r.subtitle.clone(),
                 trailing: r.trailing.clone(),
                 tone: r.tone,
+                muted: false,
             })
             .collect()
     }

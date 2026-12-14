@@ -4,13 +4,14 @@ use std::io::ErrorKind;
 use std::net::Shutdown;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use breather_proto::inbox::InboxEvent;
 use breather_proto::{JobRef, Request, Response, StorageVerb, read_frame, write_frame};
 use breather_rules::HeavyRules;
 
@@ -18,7 +19,7 @@ use crate::hub::{Shared, now_ms};
 use crate::log::RateLimitedLog;
 use crate::runs;
 use crate::storage::Storage;
-use crate::store::Store;
+use crate::store::{InboxWriter, Store};
 
 const RECENT_RUNS: u32 = 20;
 const MAX_RUNS_LIMIT: u32 = 50;
@@ -36,6 +37,7 @@ pub const POST_GRACE: Duration = Duration::from_secs(5);
 pub const RESERVE_CAP: Duration = Duration::from_secs(35 * 60);
 /// Connections of either kind, including ones whose first frame has not arrived yet.
 const MAX_OPEN: usize = MAX_CONNECTIONS + MAX_RUN_STREAMS;
+pub const INBOX_TICK: Duration = Duration::from_secs(5);
 /// Pause after a failed accept, so a persistent error (EMFILE) cannot spin a core.
 pub const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
@@ -88,6 +90,14 @@ pub struct Ctx {
     /// Open run streams and held reservations together, at most.
     pub max_run_streams: usize,
     pub storage: Storage,
+    /// breatherd's log folder; `None` keeps the inbox shape recorder from writing anywhere.
+    pub logs: Option<PathBuf>,
+    /// The inbox worker's period; tests shrink it.
+    pub inbox_tick: Duration,
+    /// The `inbox_record` setting, read once at start so a hook report never waits on SQLite.
+    inbox_recording: AtomicBool,
+    /// Every inbox store write goes through it, queued under the hub lock.
+    pub inbox_writer: InboxWriter,
     stopping: AtomicBool,
     /// Every open connection, before and after its first frame.
     open: Arc<AtomicUsize>,
@@ -104,6 +114,8 @@ impl Ctx {
         rules: Arc<HeavyRules>,
         stop_grace: Duration,
     ) -> Self {
+        let inbox_recording = AtomicBool::new(crate::inbox::recording(&store));
+        let inbox_writer = InboxWriter::spawn(Arc::clone(&store));
         Self {
             hub,
             store,
@@ -114,6 +126,10 @@ impl Ctx {
             post_grace: POST_GRACE,
             max_run_streams: MAX_RUN_STREAMS,
             storage: Storage::off(),
+            logs: None,
+            inbox_tick: INBOX_TICK,
+            inbox_recording,
+            inbox_writer,
             stopping: AtomicBool::new(false),
             open: Arc::default(),
             requests: Arc::default(),
@@ -125,6 +141,11 @@ impl Ctx {
 
     pub fn stopping(&self) -> bool {
         self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// Blocks until every inbox change queued so far is in the store (shutdown, tests).
+    pub fn flush_inbox(&self) {
+        self.inbox_writer.flush();
     }
 
     /// Stops accepting work and closes every open connection. Running jobs are left alone.
@@ -276,6 +297,37 @@ fn handle(mut stream: UnixStream, ctx: &Ctx, open: Slot) {
     }
 }
 
+/// The store write is only queued, so the hook's answer never waits on SQLite.
+fn inbox_report(ctx: &Ctx, ev: &InboxEvent) -> Response {
+    if let Some(logs) = &ctx.logs {
+        crate::inbox::record_shape(ctx.inbox_recording.load(Ordering::Relaxed), logs, ev);
+    }
+    let mut st = ctx.hub.lock();
+    let persist = st.inbox.report(ev, now_ms());
+    ctx.inbox_writer.queue(persist);
+    Response::Done("ok".into())
+}
+
+/// Saved before memory changes, under the hub lock so two edits cannot lose one another.
+fn inbox_hide_repo(ctx: &Ctx, repo: &str, hidden: bool) -> Response {
+    use crate::inbox::hidden;
+    if !hidden::valid(repo) {
+        return Response::Error("not a GitHub repo (owner/name)".into());
+    }
+    let mut st = ctx.hub.lock();
+    let Some(next) = hidden::with(&st.inbox.hidden_repos(), repo, hidden) else {
+        return Response::Done("unchanged".into());
+    };
+    if next.len() > hidden::MAX_HIDDEN {
+        return Response::Error("too many hidden repos".into());
+    }
+    if let Err(e) = hidden::save(&ctx.store, &next) {
+        return Response::Error(format!("saving hidden repos failed: {e:#}"));
+    }
+    st.inbox.hide(repo, hidden);
+    Response::Done(if hidden { "hidden" } else { "shown" }.into())
+}
+
 fn respond(req: Request, ctx: &Ctx) -> Response {
     let hub = &ctx.hub;
     match req {
@@ -285,6 +337,7 @@ fn respond(req: Request, ctx: &Ctx) -> Response {
                 sample: st.latest(),
                 jobs: st.jobs.clone(),
                 queue: st.queue.view(now_ms(), &|k, p| st.typical(k, p)),
+                inbox: st.inbox.summary(),
             }
         }
         Request::Samples { since_ms } => {
@@ -333,6 +386,27 @@ fn respond(req: Request, ctx: &Ctx) -> Response {
             session,
             tool_use_id,
         } => runs::notices(hub, &session, tool_use_id.as_deref()),
+        Request::InboxReport(ev) => inbox_report(ctx, &ev),
+        Request::InboxRecord { enabled } => {
+            if let Some(on) = enabled {
+                if let Err(e) = crate::inbox::set_recording(&ctx.store, on) {
+                    return Response::Error(format!("{e:#}"));
+                }
+                ctx.inbox_recording.store(on, Ordering::Relaxed);
+            }
+            Response::InboxRecord {
+                enabled: ctx.inbox_recording.load(Ordering::Relaxed),
+            }
+        }
+        Request::InboxHideRepo { repo, hidden } => inbox_hide_repo(ctx, &repo, hidden),
+        Request::Inbox => Response::Inbox(hub.lock().inbox.list(now_ms())),
+        Request::InboxSeen { key } => {
+            if hub.lock().inbox.mark_seen(&key) {
+                Response::Done("seen".into())
+            } else {
+                Response::Error("no such row".into())
+            }
+        }
         Request::StorageStop => {
             // Resolved here, from the child breatherd spawned: an id the app saw before a
             // restart could name another job by now.

@@ -87,6 +87,10 @@ fn handle_click(
     match click {
         Click::Quit => quit(cx),
         Click::Open => open(cx),
+        Click::Inbox => {
+            shell.update(cx, |s, cx| s.show_folder("inbox", cx));
+            open(cx);
+        }
         Click::Job(MenuAction::Allow(id)) => machine.allow(id, cx),
         // Stopping live work asks first, on the job's own page, like the palette command.
         // A pid may be reused between the snapshot and the click; the narrow window is accepted.
@@ -130,6 +134,8 @@ pub struct MenuModel {
     pub dot: DotColor,
     pub title: String,
     pub zone_line: String,
+    /// Rows in the Inbox that wait on the user; `None` when there are none.
+    pub inbox: Option<u32>,
     pub jobs: Vec<MenuJob>,
     pub more: Option<u32>,
     /// False while breatherd is unreachable: Stop and Allow would go nowhere.
@@ -143,7 +149,8 @@ pub fn menu_model(m: &MachineModel) -> MenuModel {
         .iter()
         .filter(|j| j.state == LiveState::Running)
         .count();
-    let waiting = live.len() - running;
+    let inbox = m.inbox().action;
+    let waiting = live.len() - running + inbox as usize;
     let dot = match (m.connected(), m.zone()) {
         (true, Some(Zone::Green)) => DotColor::Green,
         (true, Some(Zone::Yellow)) => DotColor::Yellow,
@@ -159,12 +166,13 @@ pub fn menu_model(m: &MachineModel) -> MenuModel {
     let jobs = live.iter().take(MAX_JOBS).map(menu_job).collect();
     MenuModel {
         dot,
-        title: if live.is_empty() {
+        title: if live.is_empty() && inbox == 0 {
             String::new()
         } else {
             format!("{running} / {waiting}")
         },
         zone_line: zone_line.to_string(),
+        inbox: (inbox > 0).then_some(inbox),
         jobs,
         actions_enabled: m.connected(),
         more: u32::try_from(live.len().saturating_sub(MAX_JOBS))

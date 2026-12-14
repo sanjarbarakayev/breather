@@ -24,6 +24,8 @@ with worktrees that agents leave behind.
 - **Cleans the disk safely.** It finds agent worktrees whose work is already merged, archives what they
   hold and removes them, and clears caches that rebuild themselves. Anything it cannot prove is safe is
   listed for you to decide.
+- **Keeps an Inbox of what waits for you.** Claude Code sessions stuck on a permission prompt or a
+  question, and GitHub pull requests that need your review or have changes requested.
 - **Shows it all in a menu bar app.** Live memory and CPU, what runs, what waits and why, with Stop,
   Allow and Resume for each job.
 
@@ -96,6 +98,20 @@ Heavy commands that do not go through the Bash tool, such as those an MCP server
 line runs, cannot be queued. Breather notices them, flags them, and tells the session to use the Bash tool
 next time.
 
+## The Inbox
+
+The app opens on the Inbox. It lists terminal Claude Code sessions that are waiting on a permission prompt
+or a question, and sends a notification when one has waited two minutes. The menu bar shows the count.
+Sessions come from the plugin's hooks, so update the plugin after an upgrade. Headless `claude -p` runs are
+never listed.
+
+GitHub pull requests come from the GitHub CLI: install `gh` with Homebrew and sign in with
+`gh auth login`. Breather lists open PRs that request your review and your own PRs with changes requested,
+and checks every five minutes. Without `gh` the rest of the Inbox still works and shows "GitHub not
+connected". A repo you never want to see can be hidden from the PR page or with
+`breather inbox hide owner/repo` (`unhide` brings it back). Hiding only filters the Inbox; nothing changes
+on GitHub.
+
 ## How the cleanup decides
 
 ![The Disk page, with worktrees that need a decision](docs/screenshots/disk.png)
@@ -163,7 +179,9 @@ breather freeze on|off    # pause outside heavy work in red, or only flag it
 
 ## Privacy
 
-Breather runs entirely on your Mac. It sends nothing anywhere, has no telemetry and needs no account.
+Breather runs on your Mac, has no telemetry and needs no account of its own. Its only network traffic is
+the Inbox asking GitHub, through your signed-in `gh`, for pull requests that involve you; without `gh` it
+makes none.
 It reads process lists, memory statistics, git state, Claude Code's local session files and Claude
 Desktop's worktree records. For cleanup it runs your local `git`, `pnpm`, `npm` and `docker`. It keeps its
 history in a SQLite file under `~/.breather`.

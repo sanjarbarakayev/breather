@@ -7,13 +7,22 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use breather::client::request_with_timeout;
+use breather_proto::inbox::InboxSummary;
 use breather_proto::{CostRow, FinishedRun, Job, JobRef, QueueView, Request, Response, Sample};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+
+use crate::inbox::source::Ask as InboxAsk;
 
 pub trait Clock: Send + Sync {
     fn now_ms(&self) -> i64;
     /// Waits up to `d` for the next action; an action ends the wait at once.
     fn recv(&self, actions: &Receiver<Action>, d: Duration) -> Result<Action, RecvTimeoutError>;
+    /// `recv` for the Inbox worker's channel.
+    fn recv_inbox(
+        &self,
+        asks: &Receiver<InboxAsk>,
+        d: Duration,
+    ) -> Result<InboxAsk, RecvTimeoutError>;
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -34,6 +43,8 @@ pub struct Snapshot {
     pub recent: Vec<FinishedRun>,
     pub costs: Vec<CostRow>,
     pub freeze_enabled: Option<bool>,
+    /// What waits in the Inbox, so the badge and the notes work while the folder is closed.
+    pub inbox: InboxSummary,
     pub link: Link,
 }
 
@@ -79,6 +90,14 @@ impl Clock for RealClock {
     fn recv(&self, actions: &Receiver<Action>, d: Duration) -> Result<Action, RecvTimeoutError> {
         actions.recv_timeout(d)
     }
+
+    fn recv_inbox(
+        &self,
+        asks: &Receiver<InboxAsk>,
+        d: Duration,
+    ) -> Result<InboxAsk, RecvTimeoutError> {
+        asks.recv_timeout(d)
+    }
 }
 
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(300);
@@ -115,6 +134,7 @@ struct Worker {
     recent: Vec<FinishedRun>,
     costs: Vec<CostRow>,
     freeze_enabled: Option<bool>,
+    inbox: InboxSummary,
     connected: bool,
     failures: usize,
     last_ok_ms: Option<i64>,
@@ -138,6 +158,7 @@ impl Worker {
             recent: Vec::new(),
             costs: Vec::new(),
             freeze_enabled: None,
+            inbox: InboxSummary::default(),
             connected: false,
             failures: 0,
             last_ok_ms: None,
@@ -269,12 +290,14 @@ impl Worker {
             sample,
             jobs,
             queue,
+            inbox,
         } = self.ask(&Request::Status)?
         else {
             return Err(());
         };
         self.jobs = jobs;
         self.queue = queue;
+        self.inbox = inbox;
         if let Some(s) = sample {
             // Out-of-order or repeated timestamps are dropped, so the series only grows forward.
             if self.samples.last().is_none_or(|last| s.ts_ms > last.ts_ms) {
@@ -375,6 +398,7 @@ impl Worker {
             recent: self.recent.clone(),
             costs: self.costs.clone(),
             freeze_enabled: self.freeze_enabled,
+            inbox: self.inbox.clone(),
             link: if self.connected {
                 Link::Connected
             } else {
@@ -451,6 +475,7 @@ mod tests {
                         sample: Some(sample(c.now_ms())),
                         jobs: Vec::new(),
                         queue: QueueView::default(),
+                        inbox: Default::default(),
                     },
                     Request::Samples { .. } => {
                         Response::Samples(h.lock().map(|v| v.clone()).unwrap_or_default())
@@ -561,6 +586,7 @@ mod tests {
                     sample: Some(sample(NOW - 500)),
                     jobs: Vec::new(),
                     queue: QueueView::default(),
+                    inbox: Default::default(),
                 },
                 Request::Samples { .. } => Response::Samples(Vec::new()),
                 Request::Jobs => Response::Jobs {
@@ -705,6 +731,7 @@ mod tests {
                 sample: None,
                 jobs: Vec::new(),
                 queue: QueueView::default(),
+                inbox: Default::default(),
             }),
             Request::Jobs => Some(Response::Jobs {
                 running: Vec::new(),

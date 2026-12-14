@@ -8,10 +8,10 @@ use std::rc::Rc;
 
 use gpui_kit::{prelude::*, *};
 
-use crate::format::duration;
+use crate::format::clock;
 use crate::strings;
 use crate::theme::{self, AREA_ALPHA, Colors, LINE_WIDTH, RULE_ALPHA};
-use scale::{Frame, gutter, nearest, project};
+use scale::{Frame, gutter, hovered, project};
 
 /// The plot grows with the pane; label collisions are judged at this smallest height,
 /// so labels that clear each other here clear each other at any taller size.
@@ -22,12 +22,15 @@ const LABEL_LINE: f32 = 13.0;
 // A hovered bucket further than this from any point sits in a gap: no readout.
 const HOVER_REACH_MS: i64 = super::model::BUCKET_MS;
 
-/// The bucket the pointer rests on, in which chart.
+/// Where the pointer rests, in which chart: x across the plot in ten-thousandths, so the
+/// point under a still pointer is found again on each frame instead of drifting with time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hover {
     pub chart: &'static str,
-    pub ts: i64,
+    pub x: u16,
 }
+
+const HOVER_SCALE: f32 = 10_000.0;
 
 pub type HoverCell = Rc<Cell<Option<Hover>>>;
 
@@ -182,12 +185,8 @@ fn paint(b: Bounds<Pixels>, p: Paint, window: &mut Window) {
 
 /// The tooltip line: when, then each series' value, named when there are several.
 fn tip_line(chart: &Chart, ts: i64, values: &[(&Series, f32)]) -> String {
-    let ago = u64::try_from(chart.frame.t1 - ts).unwrap_or(0);
-    let when = if ago < 5_000 {
-        strings::AXIS_NOW.to_string()
-    } else {
-        format!("{} {}", duration(ago), strings::AGO)
-    };
+    // Clock time, not "n s ago": a settled point keeps its label while the window slides.
+    let when = clock(ts);
     let parts = values.iter().map(|(s, v)| match s.name {
         Some(name) => format!("{name} {}", (chart.tip_text)(*v)),
         None => (chart.tip_text)(*v),
@@ -202,7 +201,8 @@ fn tip_line(chart: &Chart, ts: i64, values: &[(&Series, f32)]) -> String {
 fn readout(chart: &Chart, hover: Option<Hover>, c: &Colors) -> Option<AnyElement> {
     let hover = hover.filter(|h| h.chart == chart.id)?;
     let first = chart.series.first()?;
-    let (run, ix) = nearest(&first.runs, hover.ts, HOVER_REACH_MS)?;
+    let x = f32::from(hover.x) / HOVER_SCALE;
+    let (run, ix) = hovered(&first.runs, &chart.frame, x, HOVER_REACH_MS)?;
     let ts = first.runs[run][ix].0;
     let x = chart.frame.x(ts);
     let values: Vec<(&Series, f32)> = chart
@@ -288,7 +288,7 @@ fn plot(chart: &Chart, hover: &HoverCell, c: &Colors) -> AnyElement {
             let x = f32::from(e.position.x - b.origin.x) / f32::from(b.size.width).max(1.0);
             let next = Some(Hover {
                 chart: id,
-                ts: frame.snap(x),
+                x: (x.clamp(0.0, 1.0) * HOVER_SCALE).round() as u16,
             });
             if on_move.get() != next {
                 on_move.set(next);

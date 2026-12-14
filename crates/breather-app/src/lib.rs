@@ -6,6 +6,7 @@ extern crate gpui_kit as gpui;
 pub mod bench;
 pub mod disk;
 pub mod format;
+pub mod inbox;
 pub mod machine;
 pub mod menubar;
 pub mod module;

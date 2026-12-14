@@ -3,6 +3,7 @@
 use std::cell::OnceCell;
 use std::sync::Arc;
 
+use breather_proto::inbox::InboxSummary;
 use breather_proto::{FinishedRun, Job, JobRef, QueueEntry, Sample, Zone};
 
 use super::source::{Link, Snapshot};
@@ -102,6 +103,7 @@ pub struct MachineModel {
     rows: Vec<Row>,
     badge: Option<u32>,
     connected: bool,
+    inbox: InboxSummary,
     live: Vec<LiveJob>,
     folder_summary: String,
     zone: Option<Zone>,
@@ -150,6 +152,7 @@ impl MachineModel {
             rows,
             badge: (pending > 0).then_some(pending),
             connected: matches!(snap.link, Link::Connected),
+            inbox: snap.inbox.clone(),
             live,
             folder_summary: summary(snap),
             zone: snap.samples.last().map(|s| s.zone),
@@ -203,6 +206,11 @@ impl MachineModel {
 
     pub fn connected(&self) -> bool {
         self.connected
+    }
+
+    /// What waits in the Inbox, as the last Status reported it.
+    pub fn inbox(&self) -> &InboxSummary {
+        &self.inbox
     }
 
     pub fn live_jobs(&self) -> &[LiveJob] {
@@ -542,6 +550,7 @@ mod tests {
             recent: Vec::new(),
             costs: Vec::new(),
             freeze_enabled: None,
+            inbox: Default::default(),
             link: Link::Connected,
         }
     }

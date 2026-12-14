@@ -80,7 +80,7 @@ fn json_str(hay: &str, key: &str) -> Option<String> {
 }
 
 /// Epoch ms of an RFC 3339 timestamp (`2026-12-01T10:00:00.000Z` or with `+05:00`).
-pub(crate) fn iso_ms(s: &str) -> Option<i64> {
+pub fn iso_ms(s: &str) -> Option<i64> {
     let b = s.as_bytes();
     if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' {
         return None;

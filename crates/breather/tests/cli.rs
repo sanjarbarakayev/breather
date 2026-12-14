@@ -332,3 +332,98 @@ fn resume_needs_a_ref_or_all() {
     assert_eq!(breather(&["freeze", "on"]), (Some(2), true));
     assert_eq!(breather(&["freeze"]), (Some(2), true));
 }
+
+#[test]
+fn inbox_record_renders_and_parses() {
+    assert_eq!(render::inbox_record(true), "inbox record: on\n");
+    assert_eq!(render::inbox_record(false), "inbox record: off\n");
+    let dir = tempfile::tempdir().unwrap();
+    let breather = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_breather"))
+            .args(args)
+            .env("BREATHER_HOME", dir.path())
+            .output()
+            .unwrap();
+        let reached = String::from_utf8_lossy(&out.stderr).contains("breatherd is not running");
+        (out.status.code(), reached)
+    };
+    assert_eq!(breather(&["inbox", "record", "maybe"]), (Some(2), false));
+    assert_eq!(breather(&["inbox"]), (Some(2), true));
+    assert_eq!(breather(&["inbox", "record"]), (Some(2), true));
+    assert_eq!(breather(&["inbox", "record", "on"]), (Some(2), true));
+    assert_eq!(breather(&["inbox", "record", "off"]), (Some(2), true));
+}
+
+#[test]
+fn render_inbox_rows_seen_and_github() {
+    use breather_proto::inbox::{
+        GithubStatus, InboxList, InboxRow, PrReason, PrRow, SessionRow, SessionState,
+    };
+    let now = 10 * 60_000;
+    let session = |id: &str, state, since_ms, title: &str| {
+        InboxRow::Session(SessionRow {
+            key: format!("s:{id}"),
+            session_id: id.into(),
+            state,
+            since_ms,
+            title: title.into(),
+            project: None,
+            cwd: "/w".into(),
+            origin: None,
+            tool: Some("Bash".into()),
+        })
+    };
+    let list = InboxList {
+        rows: vec![
+            session(
+                "a",
+                SessionState::NeedsPermission,
+                now - 3 * 60_000,
+                "Fix login",
+            ),
+            InboxRow::Pr(PrRow {
+                key: "pr:o/r#7".into(),
+                repo: "o/r".into(),
+                number: 7,
+                title: "Add cache".into(),
+                url: "u".into(),
+                reason: PrReason::ReviewRequested,
+                since_ms: now - 60 * 60_000,
+            }),
+            session("b", SessionState::YourTurn, now, "breather"),
+        ],
+        seen: vec![session("c", SessionState::Asks, 0, "x")],
+        github: GithubStatus::Off,
+        hidden_repos: vec![],
+    };
+    assert_eq!(
+        render::inbox(&list, now),
+        "permission 3 min Fix login\n\
+         review 60 min o/r#7 Add cache\n\
+         your-turn 0 min breather\n\
+         seen: 1\n\
+         github: off\n"
+    );
+    let empty = InboxList {
+        rows: vec![],
+        seen: vec![],
+        github: GithubStatus::Failing {
+            since_ms: now - 120_000,
+        },
+        hidden_repos: vec![],
+    };
+    assert_eq!(
+        render::inbox(&empty, now),
+        "nothing waits\nseen: 0\ngithub: failing for 2 min\n"
+    );
+    let ok = InboxList {
+        github: GithubStatus::Ok { fetched_ms: now },
+        ..empty.clone()
+    };
+    assert!(render::inbox(&ok, now).ends_with("github: ok\n"));
+    let nc = InboxList {
+        github: GithubStatus::NotConnected,
+        ..empty
+    };
+    assert!(render::inbox(&nc, now).ends_with("github: not connected\n"));
+}

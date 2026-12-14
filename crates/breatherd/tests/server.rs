@@ -76,6 +76,7 @@ fn sock_in(dir: &tempfile::TempDir) -> PathBuf {
         db: dir.path().join("breatherd.db"),
         heavy: dir.path().join("heavy.toml"),
         sessions: dir.path().join("sessions"),
+        desktop_sessions: dir.path().join("desktop"),
     }
     .sock
 }

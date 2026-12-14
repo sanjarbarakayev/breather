@@ -109,6 +109,7 @@ impl Rig {
                         running: s.running.clone(),
                         waiting: s.waiting.clone(),
                     },
+                    inbox: Default::default(),
                 },
                 Request::Samples { .. } => Response::Samples(Vec::new()),
                 Request::Jobs => Response::Jobs {
@@ -554,6 +555,7 @@ fn a_dead_worker_shows_disconnected_not_stale_live_data(cx: &mut TestAppContext)
         recent: Vec::new(),
         costs: Vec::new(),
         freeze_enabled: Some(false),
+        inbox: Default::default(),
         link: Link::Connected,
     };
     event_tx
@@ -593,6 +595,7 @@ fn a_snapshot_reaches_the_state_without_copies(cx: &mut TestAppContext) {
         recent: Vec::new(),
         costs: Vec::new(),
         freeze_enabled: Some(false),
+        inbox: Default::default(),
         link: Link::Connected,
     };
     let samples = live.samples.clone();

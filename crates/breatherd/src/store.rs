@@ -10,8 +10,10 @@ use serde::{Serialize, de::DeserializeOwned};
 use crate::costs::{p50, p90};
 use crate::redact::redact_argv;
 
+mod inbox;
 mod reports;
 
+pub use inbox::{InboxWriter, apply_persist};
 pub use reports::LOG_MAX;
 
 const DAY_MS: i64 = 86_400_000;
@@ -42,7 +44,7 @@ pub struct FrozenPid {
 
 type RunKey = (String, Option<String>);
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -78,6 +80,21 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if version < 2 {
         migrate_v2(&tx)?;
     }
+    if version < 3 {
+        migrate_v3(&tx)?;
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS inbox_sessions (
+            session_id TEXT PRIMARY KEY,
+            json TEXT NOT NULL
+         );",
+    )?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_v3(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS storage_reports (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -87,8 +104,6 @@ fn migrate(conn: &mut Connection) -> Result<()> {
          );
          CREATE INDEX IF NOT EXISTS storage_reports_finished ON storage_reports (finished_ms);",
     )?;
-    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    tx.commit()?;
     Ok(())
 }
 
@@ -764,5 +779,74 @@ mod tests {
         assert_eq!(store.frozen().unwrap().len(), 2);
         store.clear_frozen(&[(10, 100), (99, 1)]).unwrap();
         assert_eq!(store.frozen().unwrap(), vec![row(11, 100)]);
+    }
+
+    #[test]
+    fn migrates_v3_db_keeping_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("breatherd.db");
+        phase1_db(&path);
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            let tx = conn.transaction().unwrap();
+            migrate_v2(&tx).unwrap();
+            migrate_v3(&tx).unwrap();
+            tx.pragma_update(None, "user_version", 3).unwrap();
+            tx.execute("INSERT INTO settings (key, value) VALUES ('k', 'v')", [])
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(user_version(&store), 4);
+        assert_eq!(SCHEMA_VERSION, 4);
+        assert_eq!(store.recent_runs(10).unwrap().len(), 1);
+        assert_eq!(store.setting("k").unwrap().as_deref(), Some("v"));
+        assert!(store.inbox_sessions().unwrap().is_empty());
+    }
+
+    fn session(id: &str) -> crate::inbox::Session {
+        let ev = breather_proto::inbox::InboxEvent {
+            event: breather_proto::inbox::HookEvent::Stop,
+            session_id: id.into(),
+            cwd: "/w/app".into(),
+            agent_id: None,
+            notification_type: None,
+            tool_name: None,
+            pid: Some(42),
+            parent_pid: None,
+            keys: vec![],
+        };
+        crate::inbox::Session::new(&ev, 7)
+    }
+
+    #[test]
+    fn inbox_sessions_round_trip_and_skip_bad_json() {
+        let (_dir, store) = open();
+        let mut a = session("a");
+        store.save_inbox_session(&a).unwrap();
+        store.save_inbox_session(&session("b")).unwrap();
+        a.title = Some("Fix login".into());
+        a.pid_started_ms = Some(99);
+        store.save_inbox_session(&a).unwrap();
+        store
+            .conn()
+            .unwrap()
+            .execute(
+                "INSERT INTO inbox_sessions (session_id, json) VALUES ('bad', '{not json')",
+                [],
+            )
+            .unwrap();
+        let mut got = store.inbox_sessions().unwrap();
+        got.sort_by(|x, y| x.id.cmp(&y.id));
+        assert_eq!(got, vec![a, session("b")]);
+        store.delete_inbox_session("b").unwrap();
+        store.delete_inbox_session("missing").unwrap();
+        let ids: Vec<String> = store
+            .inbox_sessions()
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, vec!["a"]);
     }
 }
