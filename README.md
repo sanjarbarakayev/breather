@@ -16,9 +16,12 @@ with worktrees that agents leave behind.
 - **Queues heavy commands.** When a Claude session runs a build, a full test suite or `tsc` through the
   Bash tool, Breather holds it until there is memory for it. Light commands (git, ls, reads, quick
   scripts) never wait.
-- **Watches memory in three zones.** Green: heavy work starts at once. Yellow: the reserve doubles and
-  heavy work waits more often. Red: new heavy work waits, and heavy work that started outside the queue
-  can be paused until memory recovers (off by default).
+- **Watches memory in three zones.** Green: heavy work starts at once. Yellow (under 3 GB free): the
+  reserve doubles and heavy work waits more often. Red: new heavy work waits, and heavy work that started
+  outside the queue can be paused until memory recovers (off by default). Red means the Mac is really
+  struggling: under 1.5 GB free, macOS reporting critical memory pressure, or memory being read back from
+  swap at a high rate. Swap that merely sits there does not count, and the app always says which reason
+  set the zone.
 - **Learns what each job costs.** Breather records the peak memory and duration of each kind of job per
   project, so a build that needs 5 GB waits for 5 GB, and a typecheck that needs 1 GB does not.
 - **Cleans the disk safely.** It finds agent worktrees whose work is already merged, archives what they
@@ -170,6 +173,7 @@ breather storage auto on          # turn automatic cleanup on (off turns it back
 breather status           # zone, memory, CPU, disk, running and waiting jobs
 breather jobs             # the queue, jobs outside it and the last 20 runs
 breather costs            # what each kind of job costs, per project
+breather zones            # how long the Mac spent in each zone, and why
 breather run -- <cmd>     # run any command through the queue
 breather allow <id>       # start a waiting job now
 breather stop <id>        # cancel a job, or pid:<n> for an outside process

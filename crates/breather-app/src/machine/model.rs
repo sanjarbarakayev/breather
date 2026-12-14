@@ -38,7 +38,7 @@ pub struct Row {
 pub enum Metric {
     MemUsed,
     MemAvailable,
-    Swap,
+    SwapinRate,
     CpuP,
     CpuE,
     Load,
@@ -51,15 +51,16 @@ const METRICS: usize = Metric::DiskFree as usize + 1;
 type Runs = Vec<Vec<(i64, f32)>>;
 
 impl Metric {
-    fn value(self, s: &Sample) -> f32 {
+    /// `None` when the sample does not carry the metric, as with swap-ins from an older breatherd.
+    fn value(self, s: &Sample) -> Option<f32> {
         match self {
-            Metric::MemUsed => s.mem_used as f32,
-            Metric::MemAvailable => s.mem_available as f32,
-            Metric::Swap => s.swap_used as f32,
-            Metric::CpuP => s.cpu_p,
-            Metric::CpuE => s.cpu_e,
-            Metric::Load => s.load1,
-            Metric::DiskFree => s.disk_free as f32,
+            Metric::MemUsed => Some(s.mem_used as f32),
+            Metric::MemAvailable => Some(s.mem_available as f32),
+            Metric::SwapinRate => s.swapin_rate,
+            Metric::CpuP => Some(s.cpu_p),
+            Metric::CpuE => Some(s.cpu_e),
+            Metric::Load => Some(s.load1),
+            Metric::DiskFree => Some(s.disk_free as f32),
         }
     }
 }
@@ -242,7 +243,7 @@ impl MachineModel {
     /// Unbroken runs of points, one per settled 30 s bucket: its samples averaged, drawn at
     /// the bucket's middle. The oldest and newest buckets are left out because the ring
     /// still drops and adds samples there, so a drawn point never moves. A bucket with no
-    /// samples is a gap and starts a new run.
+    /// samples, or none carrying the metric, is a gap and starts a new run.
     pub fn series(&self, metric: Metric) -> Runs {
         self.series[metric as usize]
             .get_or_init(|| self.build_series(metric))
@@ -250,7 +251,7 @@ impl MachineModel {
     }
 
     fn build_series(&self, metric: Metric) -> Runs {
-        let buckets: Vec<(i64, f32)> = self
+        let buckets: Vec<(i64, Option<f32>)> = self
             .samples
             .chunk_by(|a, b| bucket(a) == bucket(b))
             .map(|chunk| (bucket(&chunk[0]), average(chunk, metric)))
@@ -261,6 +262,7 @@ impl MachineModel {
         let mut runs: Runs = Vec::new();
         let mut prev: Option<i64> = None;
         for &(at, value) in settled {
+            let Some(value) = value else { continue };
             let point = (at * BUCKET_MS + BUCKET_MS / 2, value);
             match runs.last_mut() {
                 Some(run) if prev == Some(at - 1) => run.push(point),
@@ -338,9 +340,10 @@ fn bucket(s: &Sample) -> i64 {
     s.ts_ms.div_euclid(BUCKET_MS)
 }
 
-/// The mean value of a bucket's samples.
-fn average(chunk: &[Sample], metric: Metric) -> f32 {
-    chunk.iter().map(|s| metric.value(s)).sum::<f32>() / chunk.len() as f32
+/// The mean over a bucket's samples that carry the metric; `None` when none do.
+fn average(chunk: &[Sample], metric: Metric) -> Option<f32> {
+    let values: Vec<f32> = chunk.iter().filter_map(|s| metric.value(s)).collect();
+    (!values.is_empty()).then(|| values.iter().sum::<f32>() / values.len() as f32)
 }
 
 fn summary(snap: &Snapshot) -> String {
@@ -568,6 +571,10 @@ mod tests {
             cpu_e: 2.0,
             load1: 3.0,
             disk_free: 100,
+            swapin_rate: None,
+            decompression_rate: None,
+            swapin_avg: None,
+            zone_reasons: Vec::new(),
             zone: Zone::Green,
         }
     }
@@ -793,6 +800,24 @@ mod tests {
         ]
         .into();
         assert_eq!(MachineModel::new(&s, 0).series(Metric::MemUsed).len(), 1);
+    }
+
+    #[test]
+    fn missing_swapin_rates_break_the_series() {
+        let mut s = snap();
+        // Buckets 0..=5, rates everywhere but bucket 2: settled buckets 1..=4 give two runs.
+        s.samples = (0..6)
+            .map(|b| {
+                let mut x = sample(b * 30_000 + 1_000, 1);
+                x.swapin_rate = (b != 2).then_some(64.0);
+                x
+            })
+            .collect();
+        let runs = MachineModel::new(&s, 0).series(Metric::SwapinRate);
+        assert_eq!(
+            runs,
+            [vec![(45_000, 64.0)], vec![(105_000, 64.0), (135_000, 64.0)]]
+        );
     }
 
     #[test]

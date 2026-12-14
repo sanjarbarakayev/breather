@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use breather_proto::{Pressure, Sample};
 
-use crate::zone::zone;
+use crate::zone::{Rates, reasons, zone_of};
 
 const HOST_VM_INFO64: i32 = 4;
 const PROCESSOR_CPU_LOAD_INFO: i32 = 2;
@@ -211,6 +211,12 @@ fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
+/// Milliseconds since the first call; `Instant` on macOS does not advance during sleep.
+fn uptime_ms() -> i64 {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as i64
+}
+
 /// Values fixed for the life of the boot, read once.
 struct Constants {
     mem_total: u64,
@@ -249,7 +255,7 @@ fn constants() -> Option<&'static Constants> {
     Some(CONSTANTS.get_or_init(|| c))
 }
 
-pub fn read_sample(prev: &mut Option<CpuTicks>, swap_growth_5m: i64) -> Result<Sample> {
+pub fn read_sample(prev: &mut Option<CpuTicks>, rates: &mut Rates) -> Result<Sample> {
     let Some(&Constants {
         mem_total,
         page,
@@ -282,8 +288,11 @@ pub fn read_sample(prev: &mut Option<CpuTicks>, swap_growth_5m: i64) -> Result<S
     let load1 = if loads == 1 { load[0] as f32 } else { 0.0 };
 
     let pressure = pressure();
+    let ts_ms = now_ms();
+    let reading = rates.observe(uptime_ms(), vm.swapins, vm.decompressions);
+    let zone_reasons = reasons(mem_available, pressure, reading.swapin_avg);
     Ok(Sample {
-        ts_ms: now_ms(),
+        ts_ms,
         mem_total,
         mem_used: mem_total - mem_available,
         mem_available,
@@ -294,7 +303,11 @@ pub fn read_sample(prev: &mut Option<CpuTicks>, swap_growth_5m: i64) -> Result<S
         cpu_e,
         load1,
         disk_free: disk_free(),
-        zone: zone(mem_available, pressure, swap_growth_5m),
+        zone: zone_of(&zone_reasons),
+        swapin_rate: reading.swapin_rate,
+        decompression_rate: reading.decompression_rate,
+        swapin_avg: reading.swapin_avg,
+        zone_reasons,
     })
 }
 

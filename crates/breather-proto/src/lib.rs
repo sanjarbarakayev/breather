@@ -16,12 +16,45 @@ pub enum Pressure {
     Critical,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Zone {
     Green,
     Yellow,
     Red,
+}
+
+/// Why a sample is in its zone; declared order is display and priority order.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ZoneReason {
+    Critical,
+    Swapins,
+    AvailableRed,
+    AvailableYellow,
+    /// A reason added by a newer breatherd; shown neutrally, never sets a zone.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReasonMinutes {
+    pub reason: ZoneReason,
+    pub minutes: u32,
+}
+
+/// Minutes per zone for one local day, from the one-minute rows.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ZoneDay {
+    /// Local `YYYY-MM-DD`.
+    pub day: String,
+    pub green_min: u32,
+    pub yellow_min: u32,
+    pub red_min: u32,
+    pub red_reasons: Vec<ReasonMinutes>,
+    pub yellow_reasons: Vec<ReasonMinutes>,
+    /// Red or yellow minutes written before reasons were stored.
+    pub unrecorded_min: u32,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -38,6 +71,17 @@ pub struct Sample {
     pub load1: f32,
     pub disk_free: u64,
     pub zone: Zone,
+    /// Pages per second swapped in since the previous sample.
+    #[serde(default)]
+    pub swapin_rate: Option<f32>,
+    /// Pages per second decompressed since the previous sample.
+    #[serde(default)]
+    pub decompression_rate: Option<f32>,
+    /// Swap-ins per second averaged over 30 s, the value the red rule reads.
+    #[serde(default)]
+    pub swapin_avg: Option<f32>,
+    #[serde(default)]
+    pub zone_reasons: Vec<ZoneReason>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,6 +334,10 @@ pub enum StorageRunState {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     Status,
+    /// Zone minutes per local day over the last `days` days.
+    Zones {
+        days: u32,
+    },
     Samples {
         since_ms: i64,
     },
@@ -384,6 +432,7 @@ pub enum Request {
 // Adjacent tagging: internal tagging cannot serialize the newtype variants (Vec, String).
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Response {
+    Zones(Vec<ZoneDay>),
     Status {
         sample: Option<Sample>,
         jobs: Vec<Job>,
@@ -431,6 +480,35 @@ pub enum Response {
 mod tests {
     use super::inbox::*;
     use super::*;
+
+    #[test]
+    fn old_sample_json_still_parses() {
+        let json = r#"{"ts_ms":1,"mem_total":2,"mem_used":1,"mem_available":1,
+            "mem_compressed":0,"swap_used":0,"pressure":"normal","cpu_p":0.0,
+            "cpu_e":0.0,"load1":0.0,"disk_free":3,"zone":"green"}"#;
+        let s: Sample = serde_json::from_str(json).unwrap();
+        assert_eq!(s.swapin_rate, None);
+        assert_eq!(s.decompression_rate, None);
+        assert_eq!(s.swapin_avg, None);
+        assert!(s.zone_reasons.is_empty());
+    }
+
+    #[test]
+    fn reasons_from_a_newer_breatherd_parse_as_unknown() {
+        let r: Vec<ZoneReason> = serde_json::from_str(r#"["swapins","thermal"]"#).unwrap();
+        assert_eq!(r, vec![ZoneReason::Swapins, ZoneReason::Unknown]);
+        let json = r#"{"ts_ms":1,"mem_total":2,"mem_used":1,"mem_available":1,
+            "mem_compressed":0,"swap_used":0,"pressure":"normal","cpu_p":0.0,
+            "cpu_e":0.0,"load1":0.0,"disk_free":3,"zone":"red","zone_reasons":["thermal"]}"#;
+        let s: Sample = serde_json::from_str(json).unwrap();
+        assert_eq!(s.zone_reasons, vec![ZoneReason::Unknown]);
+    }
+
+    #[test]
+    fn zone_orders_green_yellow_red() {
+        assert!(Zone::Green < Zone::Yellow && Zone::Yellow < Zone::Red);
+        assert_eq!(Zone::Green.max(Zone::Red), Zone::Red);
+    }
 
     fn event() -> InboxEvent {
         InboxEvent {

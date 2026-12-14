@@ -28,3 +28,4 @@ pub mod storage;
 pub mod store;
 pub mod tracker;
 pub mod zone;
+pub mod zone_history;

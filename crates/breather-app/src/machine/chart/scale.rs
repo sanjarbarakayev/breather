@@ -102,9 +102,10 @@ pub struct Gutter {
     pub rules: Vec<f32>,
 }
 
-/// Rule labels sit at their lines and win over ticks; a tick closer than `gap` to any rule
-/// label is dropped rather than moved off its value.
-pub fn gutter(ticks: &[f32], rules: &[f32], gap: f32) -> Gutter {
+/// Rule labels sit at their lines and win over ticks; a tick whose label would overlap a
+/// rule label is dropped rather than moved off its value. Labels are `gap` tall, centred on
+/// their y; a rule label of `heights[i]` hangs that far down from its first line.
+pub fn gutter(ticks: &[f32], rules: &[f32], heights: &[f32], gap: f32) -> Gutter {
     let mut order: Vec<usize> = (0..rules.len()).collect();
     order.sort_by(|a, b| rules[*a].total_cmp(&rules[*b]));
     let mut placed = vec![0.0; rules.len()];
@@ -112,12 +113,17 @@ pub fn gutter(ticks: &[f32], rules: &[f32], gap: f32) -> Gutter {
     for i in order {
         let y = rules[i].max(floor);
         placed[i] = y;
-        floor = y + gap;
+        floor = y + heights[i];
     }
     let kept = ticks
         .iter()
         .enumerate()
-        .filter(|(_, t)| placed.iter().all(|r| (*t - r).abs() >= gap))
+        .filter(|(_, t)| {
+            placed
+                .iter()
+                .zip(heights)
+                .all(|(r, h)| **t <= r - gap || **t >= r + h)
+        })
         .map(|(i, _)| i)
         .collect();
     Gutter {
@@ -230,14 +236,27 @@ mod tests {
     #[test]
     fn rule_labels_win_over_close_ticks() {
         // Plot 140 px; ticks at 0, 70, 140; rules at 12 and 26.
-        let g = gutter(&[0.0, 70.0, 140.0], &[26.0, 12.0], 13.0);
+        let g = gutter(&[0.0, 70.0, 140.0], &[26.0, 12.0], &[13.0, 13.0], 13.0);
         assert_eq!(g.ticks, [1, 2]);
         assert_eq!(g.rules, [26.0, 12.0]);
         // Rules closer than the gap: the lower label moves down, the upper stays on its line.
-        let g = gutter(&[70.0], &[10.0, 15.0], 13.0);
+        let g = gutter(&[70.0], &[10.0, 15.0], &[13.0, 13.0], 13.0);
         assert_eq!(g.rules, [10.0, 23.0]);
         assert_eq!(g.ticks, [0]);
-        assert_eq!(gutter(&[0.0, 70.0], &[], 13.0).ticks, [0, 1]);
+        assert_eq!(gutter(&[0.0, 70.0], &[], &[], 13.0).ticks, [0, 1]);
+    }
+
+    #[test]
+    fn a_two_line_rule_label_clears_ticks_below_it() {
+        // Rule at 120 with a second line: the 140 tick sits under that line and goes,
+        // a one-line label would have kept it.
+        assert_eq!(gutter(&[0.0, 140.0], &[120.0], &[26.0], 13.0).ticks, [0]);
+        assert_eq!(gutter(&[0.0, 140.0], &[120.0], &[13.0], 13.0).ticks, [0, 1]);
+        // A rule below a two-line label moves down past both lines.
+        assert_eq!(
+            gutter(&[], &[10.0, 15.0], &[26.0, 13.0], 13.0).rules,
+            [10.0, 36.0]
+        );
     }
 
     #[test]

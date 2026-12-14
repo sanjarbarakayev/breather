@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use breather_proto::storage::{Action, Report, RunKind};
 use breather_proto::{
-    FinishedRun, Job, Origin, Pressure, Request, Response, Sample, StorageVerb, Zone, read_frame,
-    write_frame,
+    FinishedRun, Job, Origin, Pressure, ReasonMinutes, Request, Response, Sample, StorageVerb,
+    Zone, ZoneReason, read_frame, write_frame,
 };
 use breather_rules::HeavyRules;
 use breatherd::hub::Hub;
@@ -16,7 +16,7 @@ use breatherd::paths::Paths;
 use breatherd::server::{ACCEPT_BACKOFF, Ctx, bind, serve, serve_conns};
 use breatherd::state::State;
 use breatherd::storage::Storage;
-use breatherd::store::Store;
+use breatherd::store::{SampleTable, Store};
 
 fn sample(ts_ms: i64) -> Sample {
     Sample {
@@ -31,6 +31,10 @@ fn sample(ts_ms: i64) -> Sample {
         cpu_e: 1.0,
         load1: 1.0,
         disk_free: 100,
+        swapin_rate: None,
+        decompression_rate: None,
+        swapin_avg: None,
+        zone_reasons: Vec::new(),
         zone: Zone::Green,
     }
 }
@@ -270,6 +274,39 @@ fn storage_log_newest_first_and_clamped() {
     assert_eq!(log(500).len(), 20);
     let ends: Vec<i64> = log(3).iter().map(|r| r.finished_ms).collect();
     assert_eq!(ends, vec![60, 59, 58]);
+}
+
+#[test]
+fn zones_request_reads_one_minute_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = breatherd::hub::now_ms();
+    let sock = start_with(&dir, false, |s| {
+        let red = Sample {
+            zone: Zone::Red,
+            zone_reasons: vec![ZoneReason::Swapins],
+            ..sample(now - 120_000)
+        };
+        s.insert_sample(SampleTable::OneMinute, &red).unwrap();
+        s.insert_sample(SampleTable::OneMinute, &sample(now - 60_000))
+            .unwrap();
+    });
+    // Two days, summed: the rows may straddle local midnight.
+    match ask(&sock, &Request::Zones { days: 2 }) {
+        Response::Zones(days) => {
+            assert_eq!(days.iter().map(|d| d.red_min).sum::<u32>(), 1);
+            assert_eq!(days.iter().map(|d| d.green_min).sum::<u32>(), 1);
+            let reasons: Vec<ReasonMinutes> =
+                days.iter().flat_map(|d| d.red_reasons.clone()).collect();
+            assert_eq!(
+                reasons,
+                vec![ReasonMinutes {
+                    reason: ZoneReason::Swapins,
+                    minutes: 1
+                }]
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
 }
 
 fn fake_breather(dir: &tempfile::TempDir, body: &str) -> PathBuf {

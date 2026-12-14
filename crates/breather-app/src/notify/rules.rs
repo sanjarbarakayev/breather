@@ -258,6 +258,10 @@ mod tests {
             cpu_e: 1.0,
             load1: 1.0,
             disk_free,
+            swapin_rate: None,
+            decompression_rate: None,
+            swapin_avg: None,
+            zone_reasons: Vec::new(),
             zone,
         }
     }

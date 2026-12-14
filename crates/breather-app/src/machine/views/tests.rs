@@ -48,6 +48,10 @@ fn sample(ts_ms: i64) -> Sample {
         cpu_e: 20.0,
         load1: 1.0,
         disk_free: 100_000_000_000,
+        swapin_rate: None,
+        decompression_rate: None,
+        swapin_avg: None,
+        zone_reasons: Vec::new(),
         zone: Zone::Green,
     }
 }
@@ -926,4 +930,133 @@ fn a_click_on_the_palette_backdrop_closes_it(cx: &mut TestAppContext) {
     assert!(cx.update(|cx| app.shell.read(cx).has_overlay()));
     app.click(cx, "palette-backdrop");
     assert!(!cx.update(|cx| app.shell.read(cx).has_overlay()));
+}
+
+// ---- charts and the zone line ------------------------------------------------------
+
+/// An hour of 1 s samples: 6 GiB available, 9 swap-ins a second.
+fn hour() -> crate::machine::source::Snapshot {
+    let samples: Vec<Sample> = (0..3_600)
+        .map(|i| {
+            let mut s = sample(NOW - 3_600_000 + i * 1_000);
+            s.mem_available = 6 << 30;
+            s.swapin_rate = Some(9.0);
+            s
+        })
+        .collect();
+    crate::machine::source::Snapshot {
+        samples: samples.into(),
+        jobs: Vec::new(),
+        queue: breather_proto::QueueView::default(),
+        recent: Vec::new(),
+        costs: Vec::new(),
+        freeze_enabled: None,
+        inbox: Default::default(),
+        link: crate::machine::source::Link::Connected,
+    }
+}
+
+fn hour_charts(cx: &mut TestAppContext, check: impl FnOnce(&[super::chart::Chart])) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        let snap = hour();
+        let model = crate::machine::model::MachineModel::new(&snap, NOW);
+        let last = snap.samples.last().expect("an hour of samples");
+        let oldest = snap.samples[0].ts_ms;
+        let c = crate::theme::colors(cx);
+        check(&super::charts(&model, oldest, NOW, last, &c));
+    });
+}
+
+#[gpui_kit::test]
+fn memory_chart_plots_available_with_zone_rules(cx: &mut TestAppContext) {
+    hour_charts(cx, |charts| {
+        let memory = &charts[0];
+        assert_eq!(memory.id, "chart-memory");
+        let snap = hour();
+        let model = crate::machine::model::MachineModel::new(&snap, NOW);
+        let available = model.series(crate::machine::model::Metric::MemAvailable);
+        assert_eq!(memory.series[0].runs, available);
+        let rules: Vec<f32> = memory.rules.iter().map(|r| r.value).collect();
+        assert_eq!(rules, [3.0 * super::GIB, 1.5 * super::GIB]);
+    });
+}
+
+#[gpui_kit::test]
+fn swapin_chart_has_red_rule_at_ten_mb_s(cx: &mut TestAppContext) {
+    hour_charts(cx, |charts| {
+        let swapin = charts
+            .iter()
+            .find(|ch| ch.id == "chart-swapin")
+            .expect("a swap-in chart");
+        assert_eq!(swapin.title, strings::CHART_SWAPIN);
+        let rules: Vec<f32> = swapin.rules.iter().map(|r| r.value).collect();
+        assert_eq!(rules, [10.0]);
+        assert_eq!(swapin.rules[0].label, strings::RULE_RED);
+        let detail = swapin.rules[0].detail.as_ref().map(|d| d.to_string());
+        assert_eq!(detail.as_deref(), Some("10 MB/s"));
+        assert_eq!(swapin.frame.hi, 20.0);
+        // 9 pages/s of 16 KiB pages, in MiB/s.
+        let first = swapin.series[0].runs[0][0].1;
+        assert!((first - 9.0 * 16_384.0 / 1_048_576.0).abs() < 1e-6);
+    });
+}
+
+#[test]
+fn zone_line_names_the_reason() {
+    use breather_proto::ZoneReason;
+    let mut red = sample(NOW);
+    red.zone = Zone::Red;
+    red.zone_reasons = vec![ZoneReason::Swapins, ZoneReason::AvailableRed];
+    let note = super::zone_note(&red);
+    assert!(note.starts_with(strings::REASON_SWAPINS), "{note}");
+    assert!(note.contains(strings::ZONE_NOTE_RED), "{note}");
+    assert!(!note.contains(strings::REASON_AVAILABLE_RED), "{note}");
+    assert!(!note.contains(strings::PRESSURE), "{note}");
+
+    let mut yellow = sample(NOW);
+    yellow.zone = Zone::Yellow;
+    yellow.zone_reasons = vec![ZoneReason::AvailableYellow];
+    let note = super::zone_note(&yellow);
+    assert!(note.starts_with(strings::REASON_AVAILABLE_YELLOW), "{note}");
+    assert!(!note.contains(strings::PRESSURE), "{note}");
+
+    let green = sample(NOW);
+    let note = super::zone_note(&green);
+    assert_eq!(
+        note,
+        format!("{} {}", strings::PRESSURE, strings::PRESSURE_NORMAL)
+    );
+}
+
+#[test]
+fn zone_line_skips_reasons_it_cannot_name() {
+    use breather_proto::ZoneReason;
+    let mut red = sample(NOW);
+    red.zone = Zone::Red;
+    red.zone_reasons = vec![ZoneReason::Unknown, ZoneReason::Swapins];
+    let note = super::zone_note(&red);
+    assert!(note.starts_with(strings::REASON_SWAPINS), "{note}");
+
+    red.zone_reasons = vec![ZoneReason::Unknown];
+    assert_eq!(super::zone_note(&red), strings::ZONE_NOTE_RED);
+}
+
+#[test]
+fn swapin_header_leads_with_the_current_rate() {
+    let mut s = sample(NOW);
+    s.swap_used = 3 << 29;
+    s.swapin_rate = Some(640.0);
+    let tail = format!("MB/s, {} 1.5 GB", strings::IN_SWAP);
+    assert_eq!(super::swapin_header(&s), ("10.0".to_string(), tail.clone()));
+    s.swapin_rate = None;
+    assert_eq!(super::swapin_header(&s), ("\u{2013}".to_string(), tail));
+}
+
+#[test]
+fn memory_header_leads_with_available() {
+    let mut s = sample(NOW);
+    s.mem_available = 5 << 30;
+    let tail = format!("GB {} / 16 GB", strings::FREE);
+    assert_eq!(super::memory_header(&s), ("5.0".to_string(), tail));
 }

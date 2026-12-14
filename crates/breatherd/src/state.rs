@@ -13,7 +13,6 @@ use crate::runs::RunMail;
 
 /// One hour of 1 s samples.
 pub const RING_CAP: usize = 3600;
-const SWAP_WINDOW_MS: i64 = 300_000;
 
 pub type CostKey = (String, Option<String>);
 
@@ -104,15 +103,6 @@ impl State {
     pub fn latest(&self) -> Option<Sample> {
         self.ring.last().cloned()
     }
-
-    /// Swap growth against the newest sample at least 5 minutes old; 0 when there is none.
-    pub fn swap_growth_5m(&self, now_ms: i64, swap_used: u64) -> i64 {
-        let cutoff = now_ms - SWAP_WINDOW_MS;
-        match self.ring.rfind(|s| s.ts_ms <= cutoff) {
-            Some(old) => swap_used as i64 - old.swap_used as i64,
-            None => 0,
-        }
-    }
 }
 
 impl Default for State {
@@ -140,6 +130,10 @@ mod tests {
             cpu_e: 0.0,
             load1: 0.0,
             disk_free: 0,
+            swapin_rate: None,
+            decompression_rate: None,
+            swapin_avg: None,
+            zone_reasons: Vec::new(),
             zone: Zone::Green,
         }
     }
@@ -179,22 +173,5 @@ mod tests {
         assert_eq!((m.zone, m.available, m.heavy_running), (Zone::Red, 0, true));
         st.ring.push(sample(1, 0));
         assert_eq!(st.memory_now().zone, Zone::Green);
-    }
-
-    #[test]
-    fn growth_is_zero_without_an_old_enough_sample() {
-        let mut st = State::new();
-        st.ring.push(sample(100_000, 10));
-        assert_eq!(st.swap_growth_5m(200_000, 50), 0);
-    }
-
-    #[test]
-    fn growth_uses_newest_sample_at_least_five_minutes_old() {
-        let mut st = State::new();
-        st.ring.push(sample(0, 10));
-        st.ring.push(sample(100_000, 20));
-        st.ring.push(sample(250_000, 30));
-        assert_eq!(st.swap_growth_5m(400_000, 50), 30);
-        assert_eq!(st.latest().map(|s| s.ts_ms), Some(250_000));
     }
 }

@@ -2,7 +2,8 @@ use std::fmt::Write;
 
 use breather_proto::inbox::{GithubStatus, InboxList, InboxRow, PrReason, SessionState};
 use breather_proto::{
-    AdmitReason, CostRow, FinishedRun, Job, Origin, QueueEntry, QueueView, RunSummary, Sample, Zone,
+    AdmitReason, CostRow, FinishedRun, Job, Origin, QueueEntry, QueueView, ReasonMinutes,
+    RunSummary, Sample, Zone, ZoneDay, ZoneReason,
 };
 
 pub const NOT_RUNNING: &str = "breatherd is not running; running without a slot";
@@ -79,10 +80,59 @@ fn queue_line(queue: &QueueView) -> String {
     )
 }
 
+fn reason(r: ZoneReason) -> &'static str {
+    match r {
+        ZoneReason::Critical => "critical",
+        ZoneReason::Swapins => "swapins",
+        ZoneReason::AvailableRed => "available_red",
+        ZoneReason::AvailableYellow => "available_yellow",
+        ZoneReason::Unknown => "unknown",
+    }
+}
+
+fn zone_with_reasons(sample: &Sample) -> String {
+    if sample.zone_reasons.is_empty() {
+        return zone(sample.zone).to_string();
+    }
+    let names: Vec<&str> = sample.zone_reasons.iter().map(|r| reason(*r)).collect();
+    format!("{} ({})", zone(sample.zone), names.join(", "))
+}
+
+fn reason_line(label: &str, reasons: &[ReasonMinutes]) -> String {
+    if reasons.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = reasons
+        .iter()
+        .map(|r| format!("{} {} min", reason(r.reason), r.minutes))
+        .collect();
+    format!("  {label}: {}\n", parts.join(", "))
+}
+
+pub fn zones(days: &[ZoneDay]) -> String {
+    if days.is_empty() {
+        return "no samples recorded\n".to_string();
+    }
+    let mut out = String::new();
+    for d in days {
+        let _ = writeln!(
+            out,
+            "{}  green {} min, yellow {} min, red {} min",
+            d.day, d.green_min, d.yellow_min, d.red_min
+        );
+        out.push_str(&reason_line("red", &d.red_reasons));
+        out.push_str(&reason_line("yellow", &d.yellow_reasons));
+        if d.unrecorded_min > 0 {
+            let _ = writeln!(out, "  no reasons recorded: {} min", d.unrecorded_min);
+        }
+    }
+    out
+}
+
 pub fn status(sample: &Sample, jobs: &[Job], queue: &QueueView, now_ms: i64) -> String {
     let mut out = format!(
         "{}\nmemory {} / {} GB (available {})\nswap {} GB\ncpu P {:.0}% E {:.0}%\nload {:.1}\ndisk {:.0} GB free\n",
-        zone(sample.zone),
+        zone_with_reasons(sample),
         gb(sample.mem_used),
         gb(sample.mem_total),
         gb(sample.mem_available),

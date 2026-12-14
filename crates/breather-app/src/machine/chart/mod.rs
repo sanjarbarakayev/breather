@@ -46,6 +46,8 @@ pub struct Rule {
     pub value: f32,
     pub color: Hsla,
     pub label: &'static str,
+    /// A second line under the label, such as the rule's value.
+    pub detail: Option<SharedString>,
 }
 
 pub struct Chart {
@@ -88,7 +90,12 @@ fn y_gutter(chart: &Chart, c: &Colors) -> Div {
     let rule_fs: Vec<f32> = chart.rules.iter().map(|r| chart.frame.y(r.value)).collect();
     let at_min = |fs: &[f32]| fs.iter().map(|f| f * PLOT_MIN).collect::<Vec<_>>();
     let rule_ys = at_min(&rule_fs);
-    let placed = gutter(&at_min(&tick_fs), &rule_ys, LABEL_LINE);
+    let heights: Vec<f32> = chart
+        .rules
+        .iter()
+        .map(|r| LABEL_LINE * if r.detail.is_some() { 2.0 } else { 1.0 })
+        .collect();
+    let placed = gutter(&at_min(&tick_fs), &rule_ys, &heights, LABEL_LINE);
     let ticks = placed.ticks.iter().map(|&i| {
         at_y(tick_fs[i], 0.0)
             .right(px(10.0))
@@ -97,7 +104,11 @@ fn y_gutter(chart: &Chart, c: &Colors) -> Div {
     let rules = chart.rules.iter().enumerate().map(|(i, rule)| {
         at_y(rule_fs[i], placed.rules[i] - rule_ys[i])
             .right(px(10.0))
+            .flex()
+            .flex_col()
+            .items_end()
             .child(small(rule.label, rule.color))
+            .children(rule.detail.clone().map(|d| small(d, rule.color)))
     });
     div()
         .relative()

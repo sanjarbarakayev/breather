@@ -48,6 +48,10 @@ fn sample(zone: Zone, available: u64) -> Sample {
         cpu_e: 0.0,
         load1: 0.0,
         disk_free: 100,
+        swapin_rate: None,
+        decompression_rate: None,
+        swapin_avg: None,
+        zone_reasons: Vec::new(),
         zone,
     }
 }

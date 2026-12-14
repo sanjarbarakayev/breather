@@ -27,6 +27,11 @@ enum Cmd {
     Jobs,
     /// Per-kind, per-project cost of past runs
     Costs,
+    /// Minutes per zone and the reasons, per local day
+    Zones {
+        #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..=90))]
+        days: u32,
+    },
     /// Run a command once breatherd gives it a slot
     Run {
         #[arg(long)]
@@ -215,6 +220,10 @@ fn query(cmd: Cmd) -> Result<String, ClientError> {
             Response::Jobs { running, recent } => {
                 Ok(render::jobs(&queue(&sock)?, &running, &recent, now))
             }
+            other => Err(unexpected(other)),
+        },
+        Cmd::Zones { days } => match client::request(&sock, &Request::Zones { days })? {
+            Response::Zones(rows) => Ok(render::zones(&rows)),
             other => Err(unexpected(other)),
         },
         Cmd::Costs => match client::request(&sock, &Request::Costs)? {

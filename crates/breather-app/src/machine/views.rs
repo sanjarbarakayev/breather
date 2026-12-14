@@ -1,13 +1,13 @@
 //! Machine pages: the overview with live charts, and one page per job.
 
-use breather_proto::{FinishedRun, Origin, Pressure, Sample, Zone};
+use breather_proto::{FinishedRun, Origin, Pressure, Sample, Zone, ZoneReason};
 use gpui_kit::{component::ActiveTheme, prelude::*, *};
 
 use super::chart::{
     self, Chart, Rule, Series,
     scale::{Frame, nice_top, ticks, window_ms},
 };
-use super::model::{Metric, RowId};
+use super::model::{MachineModel, Metric, RowId};
 use super::module::{Confirm, JobAction, JobInfo, Machine, MachineState, RunsKey, parse_key};
 use super::source::Link;
 use crate::format::{disk_gb, duration, gb, gb_num};
@@ -16,8 +16,12 @@ use crate::theme::{self, Colors};
 use crate::toast;
 
 const GIB: f32 = 1_073_741_824.0;
-const YELLOW_ZONE_MARGIN: f32 = 3.0 * GIB;
-const RED_ZONE_MARGIN: f32 = 1.5 * GIB;
+const MIB: f32 = 1_048_576.0;
+// Mirrors breatherd's zone.rs; the app only draws them, breatherd decides the zone.
+const AVAILABLE_YELLOW: f32 = 3.0 * GIB;
+const AVAILABLE_RED: f32 = 1.5 * GIB;
+const SWAPIN_RED: f32 = 640.0;
+const PAGE_BYTES: f32 = 16_384.0;
 const CELL_MIN: Pixels = px(340.0);
 const CELL_MIN_H: Pixels = px(230.0);
 
@@ -168,22 +172,37 @@ fn pressure_name(p: Pressure) -> &'static str {
     }
 }
 
-fn zone_note(zone: Zone) -> Option<&'static str> {
-    match zone {
-        Zone::Green => None,
-        Zone::Yellow => Some(strings::ZONE_NOTE_YELLOW),
-        Zone::Red => Some(strings::ZONE_NOTE_RED),
+/// `None` for a reason from a newer breatherd this app cannot name.
+fn reason_name(r: ZoneReason) -> Option<&'static str> {
+    match r {
+        ZoneReason::Critical => Some(strings::REASON_CRITICAL),
+        ZoneReason::Swapins => Some(strings::REASON_SWAPINS),
+        ZoneReason::AvailableRed => Some(strings::REASON_AVAILABLE_RED),
+        ZoneReason::AvailableYellow => Some(strings::REASON_AVAILABLE_YELLOW),
+        ZoneReason::Unknown => None,
     }
 }
 
-/// Zone (dot plus name, the colour never alone), pressure and what the zone means; free
-/// disk and the freeze control on the right, so the machine-wide control is always in view.
-fn status_line(sample: &Sample, freeze: AnyElement, c: &Colors) -> AnyElement {
-    let pressure = format!("{} {}", strings::PRESSURE, pressure_name(sample.pressure));
-    let note = match zone_note(sample.zone) {
-        Some(n) => format!("{pressure}, {n}"),
-        None => pressure,
+/// Why the zone is what it is (breatherd lists the deciding reason first) and what it means for
+/// new jobs; green has neither, so it shows pressure.
+fn zone_note(sample: &Sample) -> String {
+    let meaning = match sample.zone {
+        Zone::Green => {
+            return format!("{} {}", strings::PRESSURE, pressure_name(sample.pressure));
+        }
+        Zone::Yellow => strings::ZONE_NOTE_YELLOW,
+        Zone::Red => strings::ZONE_NOTE_RED,
     };
+    match sample.zone_reasons.iter().find_map(|r| reason_name(*r)) {
+        Some(name) => format!("{name}, {meaning}"),
+        None => meaning.to_string(),
+    }
+}
+
+/// Zone (dot plus name, the colour never alone) and `zone_note`; free disk and
+/// the freeze control on the right, so the machine-wide control is always in view.
+fn status_line(sample: &Sample, freeze: AnyElement, c: &Colors) -> AnyElement {
+    let note = zone_note(sample);
     div()
         .flex()
         .flex_wrap()
@@ -202,7 +221,8 @@ fn status_line(sample: &Sample, freeze: AnyElement, c: &Colors) -> AnyElement {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(theme::text(zone_name(sample.zone), c.text)),
         )
-        .child(theme::text(note, c.text_muted))
+        // Shrinkable, so a narrow pane wraps the reason instead of clipping it.
+        .child(div().min_w_0().child(theme::text(note, c.text_muted)))
         .child(div().flex_1())
         .child(
             div()
@@ -284,6 +304,39 @@ fn plain_tip(v: f32) -> String {
     format!("{v:.1}")
 }
 
+fn mb_tick(v: f32) -> String {
+    if v == 0.0 {
+        "0".to_string()
+    } else {
+        format!("{v:.0} MB/s")
+    }
+}
+
+fn mb_tip(v: f32) -> String {
+    format!("{v:.1} MB/s")
+}
+
+/// Swap-in pages per second as MiB/s.
+fn mib_per_s(pages: f32) -> f32 {
+    pages * PAGE_BYTES / MIB
+}
+
+/// The memory header: free memory, the plotted value, then the total as the sidebar shows it.
+fn memory_header(last: &Sample) -> (String, String) {
+    let total = last.mem_total as f32 / GIB;
+    let rest = format!("GB {} / {total:.0} GB", strings::FREE);
+    (gb_num(last.mem_available), rest)
+}
+
+/// The swap-in header: the current rate, the plotted value, then swap in use.
+fn swapin_header(last: &Sample) -> (String, String) {
+    let rate = last
+        .swapin_rate
+        .map_or("\u{2013}".to_string(), |r| format!("{:.1}", mib_per_s(r)));
+    let rest = format!("MB/s, {} {}", strings::IN_SWAP, gb(last.swap_used));
+    (rate, rest)
+}
+
 fn peak(runs: &[Vec<(i64, f32)>]) -> f32 {
     runs.iter().flatten().map(|(_, v)| *v).fold(0.0, f32::max)
 }
@@ -297,30 +350,38 @@ fn line(runs: Vec<Vec<(i64, f32)>>, color: Hsla) -> Series {
     }
 }
 
-fn charts(state: &MachineState, last: &Sample, c: &Colors) -> Vec<Chart> {
-    let model = state.model();
-    let now = state.now_ms();
-    let oldest = state.snapshot().samples.first().map_or(now, |s| s.ts_ms);
+fn charts(model: &MachineModel, oldest: i64, now: i64, last: &Sample, c: &Colors) -> Vec<Chart> {
     let window = window_ms(oldest, now);
     let total = last.mem_total as f32;
-    let swap = model.series(Metric::Swap);
-    let swap_top = nice_top(peak(&swap) / GIB, 1.0) * GIB;
+    let swapin: Vec<Vec<(i64, f32)>> = model
+        .series(Metric::SwapinRate)
+        .into_iter()
+        .map(|run| run.into_iter().map(|(t, v)| (t, mib_per_s(v))).collect())
+        .collect();
+    let swapin_red = mib_per_s(SWAPIN_RED);
+    // Twice the red rule at least, so the rule sits at mid-height or lower and a calm
+    // baseline still shows; a burst raises the top instead of being clipped.
+    let swapin_top = nice_top(peak(&swapin), 2.0 * swapin_red);
     let load = model.series(Metric::Load);
     let load_top = nice_top(peak(&load), 1.0);
     let [s1, s2] = c.series;
+    let (free, memory_rest) = memory_header(last);
+    let (rate, swapin_rest) = swapin_header(last);
     vec![
         Chart {
             id: "chart-memory",
             title: strings::CHART_MEMORY,
-            value: big(
-                gb_num(last.mem_used),
-                Some(format!("/ {}", gb(last.mem_total))),
-                c,
-            )
-            .into_any_element(),
+            value: div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                // The stroke alone: the number beside it already says "free".
+                .child(chart::line_key(s1))
+                .child(big(free, Some(memory_rest), c))
+                .into_any_element(),
             series: vec![Series {
                 area: true,
-                ..line(model.series(Metric::MemUsed), s1)
+                ..line(model.series(Metric::MemAvailable), s1)
             }],
             frame: Frame::new(now, window, 0.0, total),
             ticks: ticks(0.0, total).to_vec(),
@@ -328,27 +389,34 @@ fn charts(state: &MachineState, last: &Sample, c: &Colors) -> Vec<Chart> {
             tip_text: gib_tip,
             rules: vec![
                 Rule {
-                    value: total - YELLOW_ZONE_MARGIN,
+                    value: AVAILABLE_YELLOW,
                     color: c.warning,
                     label: strings::RULE_YELLOW,
+                    detail: None,
                 },
                 Rule {
-                    value: total - RED_ZONE_MARGIN,
+                    value: AVAILABLE_RED,
                     color: c.critical,
                     label: strings::RULE_RED,
+                    detail: None,
                 },
             ],
         },
         Chart {
-            id: "chart-swap",
-            title: strings::CHART_SWAP,
-            value: big(gb_num(last.swap_used), Some("GB".to_string()), c).into_any_element(),
-            series: vec![line(swap, s1)],
-            frame: Frame::new(now, window, 0.0, swap_top),
-            ticks: ticks(0.0, swap_top).to_vec(),
-            tick_text: gib_tick,
-            tip_text: gib_tip,
-            rules: Vec::new(),
+            id: "chart-swapin",
+            title: strings::CHART_SWAPIN,
+            value: big(rate, Some(swapin_rest), c).into_any_element(),
+            series: vec![line(swapin, s1)],
+            frame: Frame::new(now, window, 0.0, swapin_top),
+            ticks: ticks(0.0, swapin_top).to_vec(),
+            tick_text: mb_tick,
+            tip_text: mb_tip,
+            rules: vec![Rule {
+                value: swapin_red,
+                color: c.critical,
+                label: strings::RULE_RED,
+                detail: Some(mb_tick(swapin_red).into()),
+            }],
         },
         Chart {
             id: "chart-cpu",
@@ -419,8 +487,10 @@ fn overview(machine: &Machine, state: &MachineState, cx: &App) -> AnyElement {
         .gap_x(px(32.0))
         .gap_y(px(18.0));
     grid.style().align_content = Some(AlignContent::Stretch);
+    let now = state.now_ms();
+    let oldest = snap.samples.first().map_or(now, |s| s.ts_ms);
     let grid = grid.children(
-        charts(state, last, &c)
+        charts(state.model(), oldest, now, last, &c)
             .into_iter()
             .map(|ch| cell().child(chart::render(ch, machine.hover(), &c))),
     );

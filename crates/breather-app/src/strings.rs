@@ -44,7 +44,12 @@ pub const FACT_DISK: &str = "Disk free";
 pub const ZONE_NOTE_YELLOW: &str = "new heavy jobs wait in the queue";
 pub const ZONE_NOTE_RED: &str = "new jobs wait in the queue";
 pub const CHART_MEMORY: &str = "Memory";
-pub const CHART_SWAP: &str = "Swap";
+pub const CHART_SWAPIN: &str = "Swap reads";
+pub const IN_SWAP: &str = "in swap";
+pub const REASON_CRITICAL: &str = "macOS memory pressure is critical";
+pub const REASON_SWAPINS: &str = "reading a lot from swap";
+pub const REASON_AVAILABLE_RED: &str = "under 1.5 GB free";
+pub const REASON_AVAILABLE_YELLOW: &str = "under 3 GB free";
 pub const CHART_CPU: &str = "CPU";
 pub const CHART_LOAD: &str = "Load, 1 min";
 pub const AXIS_NOW: &str = "now";
@@ -413,7 +418,12 @@ pub(crate) const ALL: &[&str] = &[
     ZONE_NOTE_YELLOW,
     ZONE_NOTE_RED,
     CHART_MEMORY,
-    CHART_SWAP,
+    CHART_SWAPIN,
+    IN_SWAP,
+    REASON_CRITICAL,
+    REASON_SWAPINS,
+    REASON_AVAILABLE_RED,
+    REASON_AVAILABLE_YELLOW,
     CHART_CPU,
     CHART_LOAD,
     AXIS_NOW,

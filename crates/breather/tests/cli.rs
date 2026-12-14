@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 
 use breather::render;
 use breather_proto::{
-    AdmitReason, CostRow, FinishedRun, Job, Origin, Pressure, QueueEntry, QueueView, RunContext,
-    RunSummary, Sample, Zone,
+    AdmitReason, CostRow, FinishedRun, Job, Origin, Pressure, QueueEntry, QueueView, ReasonMinutes,
+    RunContext, RunSummary, Sample, Zone, ZoneDay, ZoneReason,
 };
 
 // Memory is shown in binary GB, as macOS and the zone thresholds count it; disk stays decimal.
@@ -28,6 +28,10 @@ fn sample() -> Sample {
         cpu_e: 18.0,
         load1: 6.1,
         disk_free: 38 * DISK_GB,
+        swapin_rate: None,
+        decompression_rate: None,
+        swapin_avg: None,
+        zone_reasons: Vec::new(),
         zone: Zone::Yellow,
     }
 }
@@ -426,4 +430,83 @@ fn render_inbox_rows_seen_and_github() {
         ..empty
     };
     assert!(render::inbox(&nc, now).ends_with("github: not connected\n"));
+}
+
+fn zone_day() -> ZoneDay {
+    ZoneDay {
+        day: "2026-12-14".into(),
+        green_min: 1310,
+        yellow_min: 92,
+        red_min: 38,
+        red_reasons: vec![
+            ReasonMinutes {
+                reason: ZoneReason::Swapins,
+                minutes: 30,
+            },
+            ReasonMinutes {
+                reason: ZoneReason::AvailableRed,
+                minutes: 8,
+            },
+        ],
+        yellow_reasons: vec![ReasonMinutes {
+            reason: ZoneReason::AvailableYellow,
+            minutes: 92,
+        }],
+        unrecorded_min: 40,
+    }
+}
+
+#[test]
+fn render_zones() {
+    assert_eq!(
+        render::zones(&[zone_day()]),
+        "2026-12-14  green 1310 min, yellow 92 min, red 38 min\n  red: swapins 30 min, available_red 8 min\n  yellow: available_yellow 92 min\n  no reasons recorded: 40 min\n"
+    );
+}
+
+#[test]
+fn render_zones_omits_empty_lines() {
+    let day = ZoneDay {
+        red_reasons: vec![],
+        yellow_reasons: vec![],
+        unrecorded_min: 0,
+        ..zone_day()
+    };
+    assert_eq!(
+        render::zones(&[day]),
+        "2026-12-14  green 1310 min, yellow 92 min, red 38 min\n"
+    );
+}
+
+#[test]
+fn render_zones_empty() {
+    assert_eq!(render::zones(&[]), "no samples recorded\n");
+}
+
+#[test]
+fn render_status_names_zone_reasons() {
+    let red = Sample {
+        zone: Zone::Red,
+        zone_reasons: vec![ZoneReason::Swapins, ZoneReason::Critical],
+        ..sample()
+    };
+    let text = render::status(&red, &[], &QueueView::default(), 0);
+    assert!(text.starts_with("red (swapins, critical)\n"), "{text}");
+    let green = Sample {
+        zone: Zone::Green,
+        ..sample()
+    };
+    let text = render::status(&green, &[], &QueueView::default(), 0);
+    assert!(text.starts_with("green\n"), "{text}");
+}
+
+#[test]
+fn render_status_names_an_unknown_reason_neutrally() {
+    let red = Sample {
+        zone: Zone::Red,
+        zone_reasons: vec![ZoneReason::Unknown],
+        ..sample()
+    };
+    let text = render::status(&red, &[], &QueueView::default(), 0);
+    assert!(text.starts_with("red (unknown)\n"), "{text}");
 }

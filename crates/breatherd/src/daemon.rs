@@ -32,6 +32,8 @@ use crate::state::State;
 use crate::storage::Storage;
 use crate::store::{SampleTable, Store, apply_persist};
 use crate::tracker::Tracker;
+use crate::zone::Rates;
+use crate::zone_history::summarize_minute;
 
 const SAMPLE_EVERY: Duration = Duration::from_secs(1);
 const SCAN_EVERY: Duration = Duration::from_secs(2);
@@ -142,23 +144,21 @@ fn parse_test_memory(text: &str) -> (Option<Zone>, Option<u64>) {
 fn apply_test_memory(sample: &mut Sample, path: &Path) {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let (zone, available) = parse_test_memory(&text);
-    sample.zone = zone.unwrap_or(sample.zone);
+    if let Some(zone) = zone {
+        sample.zone = zone;
+        // Measured reasons would contradict a forced zone.
+        sample.zone_reasons.clear();
+    }
     sample.mem_available = available.unwrap_or(sample.mem_available);
 }
 
 fn sampler(ctx: Arc<Ctx>, test_memory: Option<PathBuf>) {
     let start = Instant::now();
     let mut prev: Option<CpuTicks> = None;
+    let mut rates = Rates::default();
     let mut log = RateLimitedLog::new();
     while next_tick(&ctx, start, SAMPLE_EVERY) {
-        // The zone is computed inside read_sample, so growth uses the previous swap reading.
-        let growth = {
-            let st = ctx.hub.lock();
-            st.ring
-                .last()
-                .map_or(0, |s| st.swap_growth_5m(s.ts_ms, s.swap_used))
-        };
-        match read_sample(&mut prev, growth) {
+        match read_sample(&mut prev, &mut rates) {
             Ok(mut sample) => {
                 if let Some(path) = &test_memory {
                     apply_test_memory(&mut sample, path);
@@ -347,20 +347,37 @@ fn track(
     (queued, running, finished)
 }
 
-/// Writes the newest ring sample into `table` every `period`. The one-minute pass also checks
-/// whether a storage run is due, so storage adds no thread of its own.
+/// Every `period` writes a row into `table`: the newest ring sample, or for one minute a
+/// summary of the minute (`summarize_minute`). The one-minute pass also checks whether a
+/// storage run is due, so storage adds no thread of its own.
 fn aggregator(ctx: Arc<Ctx>, table: SampleTable, period: Duration) {
     let start = Instant::now();
     let mut log = RateLimitedLog::new();
+    let mut last_minute_ms: Option<i64> = None;
     while next_tick(&ctx, start, period) {
-        let latest: Option<Sample> = ctx.hub.lock().latest();
+        let one_minute = matches!(table, SampleTable::OneMinute);
+        let (latest, row) = {
+            let state = ctx.hub.lock();
+            let latest: Option<Sample> = state.latest();
+            let row = if one_minute {
+                let after =
+                    last_minute_ms.unwrap_or_else(|| now_ms() - ONE_MINUTE.as_millis() as i64);
+                summarize_minute(&state.ring.since(|s| s.ts_ms > after))
+            } else {
+                latest.clone()
+            };
+            (latest, row)
+        };
         let Some(sample) = latest else {
             continue;
         };
-        if let Err(e) = ctx.store.insert_sample(table, &sample) {
-            log.log("storing a sample failed", &e);
+        if let Some(row) = row {
+            match ctx.store.insert_sample(table, &row) {
+                Ok(()) => last_minute_ms = Some(row.ts_ms),
+                Err(e) => log.log("storing a sample failed", &e),
+            }
         }
-        if matches!(table, SampleTable::OneMinute) {
+        if one_minute {
             match ctx
                 .storage
                 .tick(&ctx.store, now_ms(), sample.disk_free, sample.zone)

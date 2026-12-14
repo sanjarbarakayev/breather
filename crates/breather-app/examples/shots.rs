@@ -24,7 +24,7 @@ use breather_app::{
 };
 use breather_proto::{
     CostRow, FinishedRun, Job, Origin, Pressure, QueueEntry, QueueView, Request, Response,
-    RunContext, RunSummary, Sample, Stall, Zone,
+    RunContext, RunSummary, Sample, Stall, Zone, ZoneReason,
 };
 
 const GIB: f64 = 1_073_741_824.0;
@@ -57,6 +57,28 @@ fn build(sec: i64) -> f64 {
     (t * 3.0).min(1.0) * (1.0 - (t - 0.85).max(0.0) * 6.0).max(0.0)
 }
 
+/// Swap-ins a second: about 9 at rest, and one burst over the red line in the last 75 s,
+/// so the chart shows it settled and the zone line is red at shot time.
+fn swapins(ts_ms: i64, start_ms: i64) -> f32 {
+    let sec = ts_ms / 1_000;
+    let burst = ts_ms - start_ms >= 60 * MIN - 75_000;
+    let base = if burst { 880.0 } else { 9.0 };
+    (base * (1.0 + 0.2 * noise(sec, 6))) as f32
+}
+
+/// The zone as breatherd's zone.rs decides it, the deciding reason first.
+fn zone_reasons(available: u64, swapin_rate: f32) -> Vec<ZoneReason> {
+    let swapins = (swapin_rate >= 640.0).then_some(ZoneReason::Swapins);
+    let memory = if available < (3 * GIB as u64) / 2 {
+        Some(ZoneReason::AvailableRed)
+    } else if available < 3 * GIB as u64 {
+        Some(ZoneReason::AvailableYellow)
+    } else {
+        None
+    };
+    swapins.into_iter().chain(memory).collect()
+}
+
 fn sample(ts_ms: i64, start_ms: i64) -> Sample {
     let sec = ts_ms / 1_000;
     let age = (ts_ms - start_ms) as f64 / 3_600_000.0;
@@ -64,12 +86,12 @@ fn sample(ts_ms: i64, start_ms: i64) -> Sample {
     let used_gib = 9.2 + 1.6 * age + 2.6 * b + 0.12 * noise(sec, 1);
     let used = (used_gib * GIB) as u64;
     let available = TOTAL.saturating_sub(used);
-    let zone = if available < (3 * GIB as u64) / 2 {
-        Zone::Red
-    } else if available < 3 * GIB as u64 {
-        Zone::Yellow
-    } else {
-        Zone::Green
+    let swapin_rate = swapins(ts_ms, start_ms);
+    let zone_reasons = zone_reasons(available, swapin_rate);
+    let zone = match zone_reasons.first() {
+        Some(ZoneReason::AvailableYellow) => Zone::Yellow,
+        Some(_) => Zone::Red,
+        None => Zone::Green,
     };
     let wave = ((sec as f64) / 300.0).sin();
     Sample {
@@ -79,15 +101,20 @@ fn sample(ts_ms: i64, start_ms: i64) -> Sample {
         mem_available: available,
         mem_compressed: (1.4 * GIB) as u64,
         swap_used: ((0.6 + 0.9 * age + 0.05 * noise(sec, 2)) * GIB) as u64,
-        pressure: if zone == Zone::Green {
-            Pressure::Normal
-        } else {
+        // The kernel's level on its own clock: warn only at a build's peak, whatever the zone.
+        pressure: if b > 0.8 {
             Pressure::Warn
+        } else {
+            Pressure::Normal
         },
         cpu_p: (14.0 + 70.0 * b + 6.0 * noise(sec, 3) + 4.0 * wave).clamp(0.0, 100.0) as f32,
         cpu_e: (32.0 + 14.0 * wave + 8.0 * noise(sec, 4) + 10.0 * b).clamp(0.0, 100.0) as f32,
         load1: (2.4 + 6.5 * b + 0.6 * wave + 0.3 * noise(sec, 5)).max(0.0) as f32,
         disk_free: 212_400_000_000,
+        swapin_rate: Some(swapin_rate),
+        decompression_rate: None,
+        swapin_avg: None,
+        zone_reasons,
         zone,
     }
 }

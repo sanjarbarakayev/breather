@@ -38,6 +38,10 @@ fn red(srv: &Server, since_ms: i64) {
         cpu_e: 0.0,
         load1: 0.0,
         disk_free: 0,
+        swapin_rate: None,
+        decompression_rate: None,
+        swapin_avg: None,
+        zone_reasons: Vec::new(),
         zone: Zone::Red,
     });
     st.red_since_ms = Some(since_ms);

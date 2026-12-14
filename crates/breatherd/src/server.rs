@@ -18,11 +18,13 @@ use breather_rules::HeavyRules;
 use crate::hub::{Shared, now_ms};
 use crate::log::RateLimitedLog;
 use crate::runs;
-use crate::storage::Storage;
+use crate::storage::{Storage, local_time};
 use crate::store::{InboxWriter, Store};
+use crate::zone_history;
 
 const RECENT_RUNS: u32 = 20;
 const MAX_RUNS_LIMIT: u32 = 50;
+const DAY_MS: i64 = 86_400_000;
 /// How far past now a storage report may claim to have finished.
 const WRITE_SKEW_MS: i64 = 60_000;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -338,6 +340,19 @@ fn respond(req: Request, ctx: &Ctx) -> Response {
                 jobs: st.jobs.clone(),
                 queue: st.queue.view(now_ms(), &|k, p| st.typical(k, p)),
                 inbox: st.inbox.summary(),
+            }
+        }
+        Request::Zones { days } => {
+            let days = days.clamp(1, 90);
+            let now = now_ms();
+            match ctx.store.minute_rows(now - (i64::from(days) + 1) * DAY_MS) {
+                Ok(rows) => Response::Zones(zone_history::days(
+                    &rows,
+                    days,
+                    local_time(now).day,
+                    &|ts| local_time(ts).day,
+                )),
+                Err(e) => Response::Error(e.to_string()),
             }
         }
         Request::Samples { since_ms } => {

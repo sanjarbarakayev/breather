@@ -7,6 +7,7 @@ use breather_proto::Pressure;
 use std::collections::HashSet;
 
 use breatherd::mac::{ProcReader, read_sample, snapshot, with_details};
+use breatherd::zone::Rates;
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -18,11 +19,14 @@ fn now_ms() -> i64 {
 #[test]
 fn read_sample_reports_sane_values() {
     let mut prev = None;
-    let first = read_sample(&mut prev, 0).unwrap();
+    let mut rates = Rates::default();
+    let first = read_sample(&mut prev, &mut rates).unwrap();
     assert_eq!(first.cpu_p, 0.0);
     assert_eq!(first.cpu_e, 0.0);
     std::thread::sleep(Duration::from_secs(1));
-    let s = read_sample(&mut prev, 0).unwrap();
+    let s = read_sample(&mut prev, &mut rates).unwrap();
+    assert!(s.swapin_rate.is_some_and(|r| r >= 0.0));
+    assert!(s.decompression_rate.is_some_and(|r| r >= 0.0));
 
     assert!(s.mem_total > 0);
     assert!(s.mem_used <= s.mem_total);
