@@ -7,6 +7,8 @@ use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,6 +32,8 @@ const LIMITS: Limits = Limits {
 };
 /// The daemon ignores output growth this long after a stall: `breather run`'s own line.
 const ECHO: Duration = Duration::from_secs(10);
+/// How often the job prints a progress line once it moves again.
+const STEP_EVERY: Duration = Duration::from_millis(500);
 
 struct Daemon {
     dir: tempfile::TempDir,
@@ -59,7 +63,6 @@ fn daemon(available_mb: u64) -> Daemon {
         db: dir.path().join("breatherd.db"),
         heavy: dir.path().join("heavy.toml"),
         sessions: dir.path().join("sessions"),
-        desktop_sessions: dir.path().join("desktop"),
     };
     let sock = paths.sock.clone();
     let opts = DaemonOpts {
@@ -137,6 +140,40 @@ fn append(out: &Path, text: &str) {
     f.write_all(text.as_bytes()).unwrap();
 }
 
+/// Appends a progress line every `STEP_EVERY` until dropped, as a job that moves again keeps printing.
+struct Progress {
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Progress {
+    fn start(out: &Path) -> Progress {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (flag, out) = (Arc::clone(&stop), out.to_path_buf());
+        let thread = thread::spawn(move || {
+            let mut n = 2;
+            while !flag.load(Ordering::Relaxed) {
+                append(&out, &format!("step {n}\n"));
+                n += 1;
+                thread::sleep(STEP_EVERY);
+            }
+        });
+        Progress {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 fn running(sock: &Path, id: u64) -> QueueEntry {
     match ask(sock, &Request::Queue) {
         Response::Queue(v) => v.running.into_iter().find(|e| e.id == id).expect("running"),
@@ -192,9 +229,11 @@ fn breather_run_job_stalls_gives_its_slot_back_and_resumes() {
     thread::sleep(Duration::from_secs(5));
     assert!(running(&d.sock, id).stalled.is_some(), "still stalled");
 
-    thread::sleep(ECHO.saturating_sub(stalled_at.elapsed()) + Duration::from_secs(1));
-    append(&out, "step 2 of 3\n");
+    // Any growth that may be the echo is absorbed, so the job resumes on the first line read after the window.
+    thread::sleep(ECHO.saturating_sub(stalled_at.elapsed()));
+    let progress = Progress::start(&out);
     assert_eq!(event(&mut first), RunEvent::Resumed);
+    drop(progress);
     assert_eq!(running(&d.sock, id).stalled, None);
     // The stall notice was already read, so the session hears the job moves again.
     assert_eq!(

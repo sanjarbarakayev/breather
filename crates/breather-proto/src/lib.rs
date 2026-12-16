@@ -1,5 +1,4 @@
 mod frame;
-pub mod inbox;
 pub mod storage;
 
 use std::str::FromStr;
@@ -303,6 +302,15 @@ pub enum StorageVerb {
         path: String,
         action: storage::Action,
     },
+    /// Removes these entries of one category, each re-checked at run time; at most
+    /// `storage::REMOVE_MAX` paths.
+    Remove {
+        kind: storage::CategoryKind,
+        paths: Vec<String>,
+        /// The untouched-`storage::STALE_DAYS` bulk action: age is checked again.
+        #[serde(default)]
+        bulk: bool,
+    },
 }
 
 /// The storage run breatherd holds now, for Breather.app to show and stop.
@@ -384,7 +392,8 @@ pub enum Request {
         #[serde(default)]
         tool_use_id: Option<String>,
     },
-    /// The newest Scan, Clean or DryRun report, bounded (`Report::bounded`).
+    /// The newest Scan, Clean or DryRun report, bounded (`Report::bounded`), with the
+    /// entries of later `Remove` runs taken out (`Report::after_removal`).
     StorageReport,
     /// Summaries of the newest storage runs, newest first; `limit` is clamped to 1..=20.
     StorageLog {
@@ -409,23 +418,6 @@ pub enum Request {
     StorageNow,
     /// Stops the storage run breatherd holds now (never a job named by a client's id) → `Done`.
     StorageStop,
-    /// From `breather hook`: one Claude hook call → `Done`.
-    InboxReport(inbox::InboxEvent),
-    /// The sessions and PRs that wait on the user → `Inbox`.
-    Inbox,
-    /// Moves a row to the seen list until it changes → `Done`.
-    InboxSeen {
-        key: String,
-    },
-    /// Reads or sets the shape recorder for hook inputs; off by default.
-    InboxRecord {
-        enabled: Option<bool>,
-    },
-    /// Hides (or shows again) one repo's PRs in the Inbox; GitHub itself is untouched → `Done`.
-    InboxHideRepo {
-        repo: String,
-        hidden: bool,
-    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -438,8 +430,6 @@ pub enum Response {
         jobs: Vec<Job>,
         #[serde(default)]
         queue: QueueView,
-        #[serde(default)]
-        inbox: inbox::InboxSummary,
     },
     Samples(Vec<Sample>),
     Jobs {
@@ -470,15 +460,10 @@ pub enum Response {
         reviewed: bool,
     },
     StorageNow(Option<StorageNow>),
-    Inbox(inbox::InboxList),
-    InboxRecord {
-        enabled: bool,
-    },
 }
 
 #[cfg(test)]
 mod tests {
-    use super::inbox::*;
     use super::*;
 
     #[test]
@@ -510,82 +495,12 @@ mod tests {
         assert_eq!(Zone::Green.max(Zone::Red), Zone::Red);
     }
 
-    fn event() -> InboxEvent {
-        InboxEvent {
-            event: HookEvent::PermissionRequest,
-            session_id: "a".into(),
-            cwd: "/x".into(),
-            agent_id: None,
-            notification_type: Some("permission_prompt".into()),
-            tool_name: Some("Bash".into()),
-            pid: Some(1),
-            parent_pid: Some(2),
-            keys: vec!["cwd".into(), "session_id".into()],
-        }
-    }
-
-    #[test]
-    fn inbox_requests_round_trip() {
-        let requests = [
-            Request::InboxReport(event()),
-            Request::Inbox,
-            Request::InboxSeen { key: "s:a".into() },
-            Request::InboxRecord {
-                enabled: Some(true),
-            },
-            Request::InboxHideRepo {
-                repo: "o/r".into(),
-                hidden: true,
-            },
-        ];
-        for r in requests {
-            let back: Request = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
-            assert_eq!(back, r);
-        }
-        let row = InboxRow::Pr(PrRow {
-            key: "pr:o/r#1".into(),
-            repo: "o/r".into(),
-            number: 1,
-            title: "t".into(),
-            url: "u".into(),
-            reason: PrReason::ChangesRequested,
-            since_ms: 5,
-        });
-        let responses = [
-            Response::Inbox(InboxList {
-                rows: vec![row.clone()],
-                seen: vec![row],
-                github: GithubStatus::Ok { fetched_ms: 9 },
-                hidden_repos: vec!["o/x".into()],
-            }),
-            Response::InboxRecord { enabled: false },
-            Response::Status {
-                sample: None,
-                jobs: vec![],
-                queue: QueueView::default(),
-                inbox: InboxSummary {
-                    action: 2,
-                    permissions: vec![PermissionWait {
-                        key: "s:a".into(),
-                        since_ms: 3,
-                        title: "t".into(),
-                        tool: None,
-                    }],
-                },
-            },
-        ];
-        for r in responses {
-            let back: Response = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
-            assert_eq!(back, r);
-        }
-    }
-
     #[test]
     fn old_status_json_still_parses() {
         let json = r#"{"type":"status","data":{"sample":null,"jobs":[]}}"#;
-        let Response::Status { inbox, .. } = serde_json::from_str(json).unwrap() else {
+        let Response::Status { queue, .. } = serde_json::from_str(json).unwrap() else {
             panic!("not a status");
         };
-        assert_eq!(inbox, InboxSummary::default());
+        assert_eq!(queue, QueueView::default());
     }
 }

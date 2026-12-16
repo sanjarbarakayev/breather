@@ -1,12 +1,13 @@
 //! `breather storage`: scans and cleans the disk through `breather-storage`, then hands the report to breatherd.
 
 pub mod lock;
+pub mod stop;
 mod text;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use breather_proto::storage::{Action, Report, Skip};
+use breather_proto::storage::{Action, CategoryKind, Report, Skip};
 use breather_proto::{Request, Response};
 use breather_storage::clean::{self, Env};
 
@@ -27,6 +28,12 @@ pub enum Cmd {
     Act {
         path: PathBuf,
         action: Action,
+    },
+    /// Remove category entries the user confirmed; each is re-checked first.
+    Remove {
+        kind: CategoryKind,
+        paths: Vec<PathBuf>,
+        bulk: bool,
     },
     /// Turn breatherd's automatic runs on or off.
     Auto {
@@ -90,6 +97,18 @@ pub fn execute(cmd: Cmd, env: &Env, sock: &Path) -> Done {
         Cmd::Scan => finish(clean::scan(env), sock, 0),
         Cmd::Clean { dry_run } => finish(clean::clean(env, dry_run), sock, 0),
         Cmd::Act { path, action } => act(env, &path, action, sock),
+        Cmd::Remove { kind, paths, bulk } => remove(env, kind, &paths, bulk, sock),
+    }
+}
+
+/// Paths are taken as given: one that is not already canonical is refused, not resolved.
+fn remove(env: &Env, kind: CategoryKind, paths: &[PathBuf], bulk: bool, sock: &Path) -> Done {
+    match clean::remove(env, kind, paths, bulk) {
+        Ok(report) => {
+            let all = report.steps.iter().all(|s| s.skipped.is_none());
+            finish(report, sock, if all { 0 } else { 1 })
+        }
+        Err(e) => Done::fail(1, format!("nothing was removed: {e}\n")),
     }
 }
 

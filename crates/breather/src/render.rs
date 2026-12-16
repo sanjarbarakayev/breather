@@ -1,6 +1,5 @@
 use std::fmt::Write;
 
-use breather_proto::inbox::{GithubStatus, InboxList, InboxRow, PrReason, SessionState};
 use breather_proto::{
     AdmitReason, CostRow, FinishedRun, Job, Origin, QueueEntry, QueueView, ReasonMinutes,
     RunSummary, Sample, Zone, ZoneDay, ZoneReason,
@@ -237,67 +236,6 @@ pub fn freeze(enabled: bool, frozen: &[Job], now_ms: i64) -> String {
         .map(|j| format!("{} pid:{}", job_text(j, now_ms), j.pid));
     section(&mut out, "Frozen", lines.collect());
     out
-}
-
-fn session_state(s: SessionState) -> &'static str {
-    match s {
-        SessionState::NeedsPermission => "permission",
-        SessionState::Asks => "asks",
-        SessionState::YourTurn => "your-turn",
-        SessionState::Working => "working",
-    }
-}
-
-/// `breather inbox`: one `{state} {since} {title}` line per row, then the seen count and GitHub.
-pub fn inbox(list: &InboxList, now_ms: i64) -> String {
-    let mut out = String::new();
-    for row in &list.rows {
-        let (state, since_ms, title) = match row {
-            InboxRow::Session(s) => (session_state(s.state), s.since_ms, s.title.clone()),
-            InboxRow::Pr(p) => {
-                let reason = match p.reason {
-                    PrReason::ReviewRequested => "review",
-                    PrReason::ChangesRequested => "changes",
-                };
-                (
-                    reason,
-                    p.since_ms,
-                    format!("{}#{} {}", p.repo, p.number, p.title),
-                )
-            }
-        };
-        let _ = writeln!(out, "{state} {} min {title}", minutes(since_ms, now_ms));
-    }
-    if list.rows.is_empty() {
-        out.push_str("nothing waits\n");
-    }
-    let github = match &list.github {
-        GithubStatus::Off => "off".to_owned(),
-        GithubStatus::NotConnected => "not connected".to_owned(),
-        GithubStatus::Ok { .. } => "ok".to_owned(),
-        GithubStatus::Failing { since_ms } => {
-            format!("failing for {} min", minutes(*since_ms, now_ms))
-        }
-    };
-    let _ = write!(out, "seen: {}\ngithub: {github}\n", list.seen.len());
-    if !list.hidden_repos.is_empty() {
-        let _ = writeln!(out, "hidden repos: {}", list.hidden_repos.join(", "));
-    }
-    out
-}
-
-/// `breather inbox hide|unhide <repo>`.
-pub fn inbox_hide(repo: &str, hidden: bool) -> String {
-    if hidden {
-        format!("{repo}: hidden from the Inbox\n")
-    } else {
-        format!("{repo}: shown in the Inbox again\n")
-    }
-}
-
-/// `breather inbox record`: whether breatherd records hook input shapes.
-pub fn inbox_record(enabled: bool) -> String {
-    format!("inbox record: {}\n", if enabled { "on" } else { "off" })
 }
 
 pub fn costs(rows: &[CostRow]) -> String {

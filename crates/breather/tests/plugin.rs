@@ -14,18 +14,17 @@ fn json(path: &str) -> Value {
     serde_json::from_str(&text).expect("valid JSON")
 }
 
-/// (event, matcher, breather hook argument, timeout in seconds). No matcher: every tool reports to
-/// the Inbox, and the Bash-only work filters by tool itself.
-const WIRING: [(&str, Option<&str>, &str, u64); 9] = [
+/// (event, matcher, breather hook argument, timeout in seconds)
+const WIRING: [(&str, Option<&str>, &str, u64); 4] = [
     ("SessionStart", None, "session-start", 5),
-    ("PreToolUse", None, "pre-tool-use", 1260),
-    ("PostToolUse", None, "post-tool-use", 5),
-    ("PostToolUseFailure", None, "post-tool-use-failure", 5),
-    ("PermissionRequest", None, "permission-request", 2),
-    ("Notification", None, "notification", 2),
-    ("UserPromptSubmit", None, "user-prompt-submit", 2),
-    ("Stop", None, "stop", 2),
-    ("SessionEnd", None, "session-end", 2),
+    ("PreToolUse", Some("Bash"), "pre-tool-use", 1260),
+    ("PostToolUse", Some("Bash"), "post-tool-use", 5),
+    (
+        "PostToolUseFailure",
+        Some("Bash"),
+        "post-tool-use-failure",
+        5,
+    ),
 ];
 
 #[test]
@@ -75,7 +74,7 @@ fn manifests_parse() {
     assert_eq!(marketplace["plugins"][0]["source"], "./breather");
     let plugin = json("breather/.claude-plugin/plugin.json");
     assert_eq!(plugin["name"], "breather");
-    assert_eq!(plugin["version"], "0.2.0");
+    assert_eq!(plugin["version"], "0.3.0");
 }
 
 #[test]

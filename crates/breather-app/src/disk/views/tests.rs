@@ -36,6 +36,12 @@ struct Held {
     reviewed: bool,
     /// The storage run breatherd has queued or running.
     now: Option<StorageNow>,
+    /// Categories of the newest report.
+    categories: Vec<breather_proto::storage::Category>,
+    /// Runs newer than the newest report, newest first: they lead the log.
+    newer: Vec<breather_proto::storage::Report>,
+    /// Who started the newer runs, as breatherd recorded it.
+    origin: breather_proto::storage::RunOrigin,
 }
 
 impl Rig {
@@ -52,6 +58,9 @@ impl Rig {
             rows: Some(rows),
             reviewed: false,
             now: None,
+            categories: vec![],
+            newer: vec![],
+            origin: breather_proto::storage::RunOrigin::Auto,
         })
     }
 
@@ -71,6 +80,9 @@ impl Rig {
             ]),
             reviewed: false,
             now: None,
+            categories: vec![],
+            newer: vec![],
+            origin: breather_proto::storage::RunOrigin::Auto,
         }
     }
 
@@ -79,13 +91,17 @@ impl Rig {
         let run_error: Arc<Mutex<Option<String>>> = Arc::default();
         let err = run_error.clone();
         fake.answer(move |req| {
-            let newest = held
-                .rows
-                .clone()
-                .map(|rows| report(held.kind, NOW - 60_000, rows));
-            let log = newest
+            let newest = held.rows.clone().map(|rows| {
+                let mut r = report(held.kind, NOW - 60_000, rows);
+                r.categories = held.categories.clone();
+                r
+            });
+            let of = breather_proto::storage::ReportSummary::of;
+            let log = held
+                .newer
                 .iter()
-                .map(breather_proto::storage::ReportSummary::of)
+                .map(|r| of(r).with_origin(held.origin))
+                .chain(newest.iter().map(of))
                 .collect();
             Some(match req {
                 Request::StorageReport => Response::StorageReport(newest),
@@ -151,6 +167,7 @@ impl Drop for Rig {
 struct App {
     window: WindowHandle<Root>,
     shell: gpui_kit::Entity<Shell>,
+    disk: crate::disk::module::Disk,
 }
 
 fn open(cx: &mut TestAppContext, rig: &Rig) -> App {
@@ -168,6 +185,7 @@ fn open(cx: &mut TestAppContext, rig: &Rig) -> App {
         })
     });
     let module = cx.update(|cx| DiskModule::start_with(sock, clock, space, cx));
+    let disk = module.disk().clone();
     let mut shell = None;
     let window = cx.open_window(size(px(1200.0), px(800.0)), |window, cx| {
         let s = cx.new(|_| Shell::new(vec![Box::new(module)]));
@@ -175,7 +193,11 @@ fn open(cx: &mut TestAppContext, rig: &Rig) -> App {
         Root::new(s, window, cx)
     });
     let shell = shell.expect("the window ran its builder");
-    let app = App { window, shell };
+    let app = App {
+        window,
+        shell,
+        disk,
+    };
     app.render(cx);
     app
 }
@@ -195,8 +217,12 @@ impl App {
     }
 
     fn has_id(&self, cx: &mut TestAppContext, id: &str) -> bool {
+        self.has(cx, id.to_string())
+    }
+
+    fn has(&self, cx: &mut TestAppContext, id: impl Into<gpui_kit::ElementId>) -> bool {
         self.render(cx);
-        let id = id.to_string();
+        let id = id.into();
         cx.update_window(self.window.into(), |_, w, _| w.try_find(id).is_some())
             .expect("window is open")
     }
@@ -241,7 +267,7 @@ fn delete_asks_then_sends_act(cx: &mut TestAppContext) {
     let rig = Rig::new();
     let app = open_item(cx, &rig);
     app.click(cx, "disk-delete");
-    assert!(app.shows(cx, strings::CONFIRM_DELETE));
+    assert!(app.shows(cx, strings::CONFIRM_DELETE()));
     std::thread::sleep(Duration::from_millis(100));
     cx.run_until_parked();
     assert!(rig.runs().is_empty(), "nothing sent before the yes");
@@ -251,8 +277,8 @@ fn delete_asks_then_sends_act(cx: &mut TestAppContext) {
     rig.wait(cx, |_| !rig.runs().is_empty());
     assert_eq!(rig.runs(), [act(Action::Delete)]);
     rig.wait(cx, |_| rig.polls() > polls);
-    assert!(!app.shows(cx, strings::CONFIRM_DELETE));
-    rig.wait(cx, |cx| app.shows(cx, strings::DELETE_STARTED));
+    assert!(!app.shows(cx, strings::CONFIRM_DELETE()));
+    rig.wait(cx, |cx| app.shows(cx, strings::DELETE_STARTED()));
 }
 
 #[gpui_kit::test]
@@ -262,7 +288,7 @@ fn lighten_sends_act_at_once(cx: &mut TestAppContext) {
     app.click(cx, "disk-lighten");
     rig.wait(cx, |_| !rig.runs().is_empty());
     assert_eq!(rig.runs(), [act(Action::Lighten)]);
-    assert!(!app.shows(cx, strings::CONFIRM_DELETE));
+    assert!(!app.shows(cx, strings::CONFIRM_DELETE()));
 }
 
 #[gpui_kit::test]
@@ -283,9 +309,9 @@ fn keep_snoozes_for_30_days(cx: &mut TestAppContext) {
 fn reviewed_clean_now_asks_then_sends_clean(cx: &mut TestAppContext) {
     let rig = Rig::reviewed();
     let app = open(cx, &rig);
-    rig.wait(cx, |cx| app.shows(cx, strings::CLEAN_NOW));
+    rig.wait(cx, |cx| app.shows(cx, strings::CLEAN_NOW()));
     app.click(cx, "disk-clean-now");
-    assert!(app.shows(cx, strings::CONFIRM_CLEAN));
+    assert!(app.shows(cx, strings::CONFIRM_CLEAN()));
     std::thread::sleep(Duration::from_millis(100));
     cx.run_until_parked();
     assert!(rig.runs().is_empty(), "nothing sent before the yes");
@@ -293,28 +319,28 @@ fn reviewed_clean_now_asks_then_sends_clean(cx: &mut TestAppContext) {
     app.click(cx, "confirm-clean-yes");
     rig.wait(cx, |_| !rig.runs().is_empty());
     assert_eq!(rig.runs(), [StorageVerb::Clean]);
-    assert!(!app.shows(cx, strings::CONFIRM_CLEAN));
-    rig.wait(cx, |cx| app.shows(cx, strings::CLEAN_STARTED));
+    assert!(!app.shows(cx, strings::CONFIRM_CLEAN()));
+    rig.wait(cx, |cx| app.shows(cx, strings::CLEAN_STARTED()));
 }
 
 #[gpui_kit::test]
 fn before_a_review_the_button_runs_a_dry_run(cx: &mut TestAppContext) {
     let rig = Rig::new();
     let app = open(cx, &rig);
-    rig.wait(cx, |cx| app.shows(cx, strings::REVIEW_RUN));
-    assert!(!app.shows(cx, strings::CLEAN_NOW));
+    rig.wait(cx, |cx| app.shows(cx, strings::REVIEW_RUN()));
+    assert!(!app.shows(cx, strings::CLEAN_NOW()));
     app.click(cx, "disk-clean-now");
     rig.wait(cx, |_| !rig.runs().is_empty());
     assert_eq!(rig.runs(), [StorageVerb::DryRun]);
-    rig.wait(cx, |cx| app.shows(cx, strings::REVIEW_STARTED));
+    rig.wait(cx, |cx| app.shows(cx, strings::REVIEW_STARTED()));
 }
 
 #[gpui_kit::test]
 fn overview_says_when_automatic_cleaning_is_off(cx: &mut TestAppContext) {
     let rig = Rig::new();
     let app = open(cx, &rig);
-    rig.wait(cx, |cx| app.shows(cx, strings::AUTO_OFF));
-    assert!(!app.shows(cx, strings::NEXT_CLEAN));
+    rig.wait(cx, |cx| app.shows(cx, strings::AUTO_OFF()));
+    assert!(!app.shows(cx, strings::NEXT_CLEAN()));
     // Running by hand still works.
     app.click(cx, "disk-clean-now");
     rig.wait(cx, |_| rig.runs() == [StorageVerb::DryRun]);
@@ -327,8 +353,8 @@ fn no_report_yet_says_so(cx: &mut TestAppContext) {
         ..Rig::held()
     });
     let app = open(cx, &rig);
-    rig.wait(cx, |cx| app.shows(cx, strings::NO_REPORT));
-    assert!(!app.shows(cx, strings::HISTORY_EMPTY));
+    rig.wait(cx, |cx| app.shows(cx, strings::NO_REPORT()));
+    assert!(!app.shows(cx, strings::HISTORY_EMPTY()));
 }
 
 #[gpui_kit::test]
@@ -338,11 +364,10 @@ fn a_dry_run_shows_what_a_clean_would_remove(cx: &mut TestAppContext) {
     let rig = Rig::holding(Held {
         kind: RunKind::DryRun,
         rows: Some(vec![gone]),
-        reviewed: false,
-        now: None,
+        ..Rig::held()
     });
     let app = open(cx, &rig);
-    rig.wait(cx, |cx| app.shows(cx, strings::WOULD_REMOVE_TITLE));
+    rig.wait(cx, |cx| app.shows(cx, strings::WOULD_REMOVE_TITLE()));
     assert!(app.shows(cx, "old-done"));
 }
 
@@ -354,7 +379,7 @@ fn a_run_in_progress_shows_a_toast(cx: &mut TestAppContext) {
     let app = open(cx, &rig);
     rig.wait(cx, |cx| app.shows(cx, "46 GB"));
     app.click(cx, "disk-clean-now");
-    rig.wait(cx, |cx| app.shows(cx, strings::RUN_BUSY));
+    rig.wait(cx, |cx| app.shows(cx, strings::RUN_BUSY()));
 }
 
 #[gpui_kit::test]
@@ -366,7 +391,7 @@ fn a_hidden_item_is_picked_from_the_more_page_and_the_list_folds_again(cx: &mut 
     let app = open(cx, &rig);
     rig.wait(cx, |cx| app.has_id(cx, "row-more"));
     app.click(cx, "row-more");
-    assert!(app.shows(cx, strings::MORE_PAGE));
+    assert!(app.shows(cx, strings::MORE_PAGE()));
 
     let fifth = "/Users/me/dev/breather/.claude/worktrees/w4";
     let fifth_row = format!("row-wt:{fifth}");
@@ -374,11 +399,11 @@ fn a_hidden_item_is_picked_from_the_more_page_and_the_list_folds_again(cx: &mut 
     app.click(cx, ("disk-more", 0usize));
     let selected = cx.update(|cx| app.shell.read(cx).selected_row());
     assert_eq!(selected.as_deref(), Some(format!("wt:{fifth}").as_str()));
-    assert!(app.has_id(cx, &fifth_row));
     assert!(app.has_id(cx, "disk-delete"), "the worktree page is shown");
-    assert!(app.shows(cx, strings::SHOW_LESS));
 
-    app.click(cx, "row-more");
+    // Rows are cards on the overview; going back there leaves the picked row, so the full
+    // list folds again.
+    app.click(cx, "shell-back");
     assert!(!app.has_id(cx, &fifth_row), "folded again");
     assert!(app.shows(cx, "+2 more"));
 }
@@ -416,7 +441,7 @@ fn an_act_in_flight_shows_on_its_row_and_page_and_can_be_cancelled(cx: &mut Test
 
     app.click(cx, "disk-run-stop");
     rig.wait(cx, |_| rig.fake.requests().contains(&Request::StorageStop));
-    rig.wait(cx, |cx| app.shows(cx, strings::RUN_STOPPED));
+    rig.wait(cx, |cx| app.shows(cx, strings::RUN_STOPPED()));
     // breatherd picks the run itself: an id seen before a restart is never sent.
     assert!(
         !rig.fake
@@ -439,8 +464,8 @@ fn a_running_delete_says_it_writes_the_archive(cx: &mut TestAppContext) {
     let row = format!("row-wt:{ITEM}");
     rig.wait(cx, |cx| app.has_id(cx, &row));
     app.click(cx, row);
-    rig.wait(cx, |cx| app.shows(cx, strings::RUN_ARCHIVING));
-    assert!(app.shows(cx, strings::STOP));
+    rig.wait(cx, |cx| app.shows(cx, strings::RUN_ARCHIVING()));
+    assert!(app.shows(cx, strings::STOP()));
 }
 
 #[gpui_kit::test]
@@ -453,8 +478,13 @@ fn a_clean_in_flight_shows_on_the_overview(cx: &mut TestAppContext) {
         ..Rig::held()
     });
     let app = open(cx, &rig);
-    rig.wait(cx, |cx| app.shows(cx, "Cleanup: running"));
+    rig.wait(cx, |cx| app.shows(cx, "Cleaning, 0:00"));
     assert!(app.has_id(cx, "disk-run-stop"));
+    assert!(app.has_id(cx, "disk-run-bar"));
+    assert!(
+        !app.has_id(cx, "disk-clean-now"),
+        "the status takes the button's place"
+    );
 }
 
 #[gpui_kit::test]
@@ -472,8 +502,9 @@ fn the_busy_toast_names_the_run_in_the_way(cx: &mut TestAppContext) {
     *rig.run_error.lock().expect("lock") =
         Some("a storage run is already queued or running".into());
     let app = open(cx, &rig);
-    rig.wait(cx, |cx| app.shows(cx, "Scan: #1 in the queue"));
-    app.click(cx, "disk-clean-now");
+    rig.wait(cx, |cx| app.shows(cx, "Queued #1"));
+    // The hero shows the run instead of the button; the palette's command still asks.
+    cx.update(|cx| app.disk.clean_now(cx));
     rig.wait(cx, |cx| {
         app.shows(cx, "Waiting for scan to finish: #1 in the queue")
     });
@@ -492,8 +523,9 @@ fn an_act_in_flight_also_shows_on_the_overview(cx: &mut TestAppContext) {
         ..Rig::held()
     });
     let app = open(cx, &rig);
-    rig.wait(cx, |cx| {
-        app.shows(cx, "Deleting sad-fermat: #2 in the queue, ~5 min")
-    });
+    rig.wait(cx, |cx| app.shows(cx, "Queued #2, ~5 min"));
+    assert!(app.shows(cx, "Deleting sad-fermat"));
     assert!(app.has_id(cx, "disk-run-stop"));
 }
+
+mod actions;

@@ -109,14 +109,12 @@ pub fn start(stop_grace: Duration) -> Server {
     let listener = bind(&sock).unwrap();
     let hub: Shared = Arc::new(Hub::new(State::new()));
     let store = Arc::new(Store::open(&dir.path().join("breatherd.db")).unwrap());
-    let mut ctx = Ctx::new(
+    let ctx = Arc::new(Ctx::new(
         Arc::clone(&hub),
         Arc::clone(&store),
         Arc::new(HeavyRules::builtin()),
         stop_grace,
-    );
-    ctx.logs = Some(dir.path().join("logs"));
-    let ctx = Arc::new(ctx);
+    ));
     let serving = Arc::clone(&ctx);
     thread::spawn(move || serve(listener, serving));
     Server {

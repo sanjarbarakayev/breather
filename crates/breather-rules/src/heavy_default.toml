@@ -137,3 +137,11 @@ tokens = [
   "storage",
   "act"
 ]
+
+[[rule]]
+kind = "storage"
+tokens = [
+  "breather",
+  "storage",
+  "remove"
+]

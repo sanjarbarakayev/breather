@@ -375,3 +375,32 @@ fn auto_without_breatherd_exits_2() {
     let done = execute(Cmd::Auto { enabled: true }, &lab.env(), &sock);
     assert_eq!(done.code, 2);
 }
+
+#[test]
+fn cli_remove_reports_each_path() {
+    use breather_proto::storage::CategoryKind;
+    let lab = lab();
+    let (_dir, sock) = no_daemon();
+    let mut env = lab.env();
+    env.app_dirs = vec![];
+    let cache = lab.home.join("Library/Caches/com.example.app");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("blob"), "x".repeat(10_000)).unwrap();
+    let outside = lab.home.join("dev/acme");
+    let remove = |paths: Vec<PathBuf>| Cmd::Remove {
+        kind: CategoryKind::LibraryCaches,
+        paths,
+        bulk: false,
+    };
+
+    let done = execute(remove(vec![cache.clone(), outside.clone()]), &env, &sock);
+    assert_eq!(done.code, 1, "one path was refused: {}", done.out);
+    assert!(done.out.contains("removed com.example.app"), "{}", done.out);
+    assert!(done.out.contains("skipped acme"), "{}", done.out);
+    assert!(!cache.exists() && outside.exists());
+
+    let many = remove(vec![outside.clone(); 101]);
+    let done = execute(many, &env, &sock);
+    assert_eq!(done.code, 1);
+    assert!(done.out.starts_with("nothing was removed"), "{}", done.out);
+}

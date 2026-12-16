@@ -343,12 +343,12 @@ pub fn render(chart: Chart, hover: &HoverCell, c: &Colors) -> AnyElement {
             format!(
                 "{} {} {}",
                 chart.frame.minutes(),
-                strings::UNIT_MIN,
-                strings::AGO
+                strings::UNIT_MIN(),
+                strings::AGO()
             ),
             c.text_faint,
         ))
-        .child(small(strings::AXIS_NOW, c.text_faint));
+        .child(small(strings::AXIS_NOW(), c.text_faint));
     div()
         .id(chart.id)
         .flex_1()

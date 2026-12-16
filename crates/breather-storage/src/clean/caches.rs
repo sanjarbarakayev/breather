@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
+use super::roots::holds_home;
 use super::{Run, UNTOUCHED_MS, delta, run_tool};
 use crate::facts::{MTIME_WALK_LIMIT, newest_mtime_ms};
 use crate::report::{Skip, StepKind, StepResult};
@@ -27,6 +28,8 @@ pub(super) fn build_caches(run: &mut Run) {
             roots.insert(d.to_path_buf());
         });
     }
+    // No guard runs before these deletes: a checkout holding home is left out whole.
+    roots.retain(|r| !holds_home(r, &run.env.home));
     let now = run.env.now();
     // A worktree under the dev root is reached both ways: real paths dedupe it.
     let found: BTreeSet<PathBuf> = roots
@@ -96,6 +99,7 @@ pub(super) fn docker(run: &mut Run) {
         detail: details.join("\n"),
         skipped,
         paths: Vec::new(),
+        entry: None,
     });
 }
 
@@ -112,6 +116,7 @@ pub(super) fn remove_all(run: &mut Run, kind: StepKind, found: Vec<PathBuf>) {
             detail: format!("{} folders", found.len()),
             skipped: Some(Skip::DryRun),
             paths: paths(&found),
+            entry: None,
         });
         return;
     }
@@ -132,12 +137,19 @@ pub(super) fn remove_all(run: &mut Run, kind: StepKind, found: Vec<PathBuf>) {
             Err(e) => errors.push(format!("{}: {e}", dir.display())),
         }
     }
+    // A step that touched nothing freed nothing: other writers' bytes are not its own.
+    let untouched = removed.is_empty() && errors.is_empty();
     run.steps.push(StepResult {
         kind,
-        freed_measured: delta(before, run.env.free()),
+        freed_measured: if untouched {
+            Some(0)
+        } else {
+            delta(before, run.env.free())
+        },
         detail: errors.join("\n"),
         skipped: None,
         paths: paths(&removed),
+        entry: None,
     });
 }
 
@@ -160,7 +172,7 @@ pub(super) fn deep_newest(dir: &Path) -> Option<i64> {
 }
 
 /// The folder and its direct entries.
-fn shallow_newest(dir: &Path) -> Option<i64> {
+pub(super) fn shallow_newest(dir: &Path) -> Option<i64> {
     let entries = fs::read_dir(dir).ok()?;
     let mut newest = mtime_ms(dir)?;
     for e in entries {

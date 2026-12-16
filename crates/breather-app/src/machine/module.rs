@@ -25,7 +25,8 @@ use crate::toast::{self, Toasts};
 
 const COMMAND_CHARS: usize = 200;
 // A laptop: screen and base, stroked in the text colour.
-const MAC_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5" width="16" height="11" rx="2"/><path d="M2 20h20"/></svg>"#;
+/// Phosphor Icons (MIT, see assets/icons/LICENSE).
+const MAC_ICON: &[u8] = include_bytes!("../../assets/icons/laptop-duotone.svg");
 
 pub type RunsKey = (String, Option<String>);
 
@@ -127,7 +128,6 @@ fn offline() -> Snapshot {
         recent: Vec::new(),
         costs: Vec::new(),
         freeze_enabled: None,
-        inbox: Default::default(),
         link: Link::Disconnected {
             last_ok_ms: None,
             retry_in: Duration::ZERO,
@@ -223,8 +223,8 @@ impl MachineState {
         match reply {
             // A Freeze answer carries no text: say which state it ended in.
             Reply::Done(text) if text.is_empty() => match sent {
-                Inflight::Freeze(true) => Some(strings::FREEZE_ON.to_string()),
-                Inflight::Freeze(false) => Some(strings::FREEZE_OFF.to_string()),
+                Inflight::Freeze(true) => Some(strings::FREEZE_ON().to_string()),
+                Inflight::Freeze(false) => Some(strings::FREEZE_OFF().to_string()),
                 _ => None,
             },
             Reply::Done(text) | Reply::Error(text) => Some(text),
@@ -307,7 +307,7 @@ impl MachineState {
         let snap = &self.snap;
         let since = |ms: i64| u64::try_from(self.now_ms - ms).unwrap_or(0);
         match id {
-            RowId::Overview => None,
+            RowId::Overview | RowId::Charts => None,
             RowId::Queue(qid) => {
                 let q = &snap.queue;
                 let running = q.running.iter().find(|e| e.id == *qid);
@@ -418,7 +418,7 @@ impl MachineState {
         }
         let overview = key(&RowId::Overview);
         match parse_key(selected)? {
-            RowId::Overview => None,
+            RowId::Overview | RowId::Charts => None,
             id @ (RowId::Queue(_) | RowId::Pid(_)) => {
                 (self.model.select(&id) != id).then_some(overview)
             }
@@ -437,9 +437,13 @@ impl MachineState {
     }
 }
 
+pub const OVERVIEW_KEY: &str = "overview";
+pub const CHARTS_KEY: &str = "charts";
+
 pub fn key(id: &RowId) -> String {
     match id {
         RowId::Overview => "overview".to_string(),
+        RowId::Charts => CHARTS_KEY.to_string(),
         RowId::Queue(id) => format!("q:{id}"),
         RowId::Pid(pid) => format!("pid:{pid}"),
         RowId::Recent(i) => format!("r:{i}"),
@@ -449,6 +453,9 @@ pub fn key(id: &RowId) -> String {
 pub fn parse_key(key: &str) -> Option<RowId> {
     if key == "overview" {
         return Some(RowId::Overview);
+    }
+    if key == CHARTS_KEY {
+        return Some(RowId::Charts);
     }
     let (kind, rest) = key.split_once(':')?;
     match kind {
@@ -523,7 +530,7 @@ impl Machine {
 
     fn send(&self, action: Action, cx: &mut App) {
         if !self.state.borrow_mut().send(action) {
-            self.show_toast(strings::BREATHERD_DOWN.to_string(), cx);
+            self.show_toast(strings::BREATHERD_DOWN().to_string(), cx);
         }
     }
 
@@ -634,7 +641,7 @@ impl Module for MachineModule {
         let state = self.machine.state();
         FolderEntry {
             id: "mac",
-            label: strings::FOLDER_MAC,
+            label: strings::FOLDER_MAC(),
             icon: FolderIcon::Svg(MAC_ICON),
             badge: state.model().badge(),
             badge_tone: Tone::Normal,
@@ -644,26 +651,13 @@ impl Module for MachineModule {
                 Zone::Red => Tone::Danger,
             }),
             footer: Some(state.model().folder_summary()),
+            value: state.model().used_short(),
             pinned_bottom: true,
         }
     }
 
     fn rows(&self) -> Vec<ListRow> {
-        self.machine
-            .state()
-            .model()
-            .rows()
-            .iter()
-            .map(|r| ListRow {
-                key: key(&r.id),
-                section: r.section,
-                title: r.title.clone(),
-                subtitle: r.subtitle.clone(),
-                trailing: r.trailing.clone(),
-                tone: r.tone,
-                muted: false,
-            })
-            .collect()
+        list_rows(&self.machine.state())
     }
 
     fn detail(&self, row: &str, _window: &mut Window, cx: &mut App) -> AnyElement {
@@ -681,4 +675,32 @@ impl Module for MachineModule {
     fn follow_row(&self, selected: &str) -> Option<String> {
         self.machine.state().follow(selected)
     }
+
+    fn overview_key(&self) -> Option<&'static str> {
+        Some(OVERVIEW_KEY)
+    }
+}
+
+/// The folder's rows, for the shell and for the overview page's cards; the charts page
+/// comes last, so the palette and the arrows reach it too.
+pub fn list_rows(state: &MachineState) -> Vec<ListRow> {
+    let jobs = state.model().rows().iter().map(|r| ListRow {
+        key: key(&r.id),
+        section: r.section,
+        title: r.title.clone(),
+        subtitle: r.subtitle.clone(),
+        trailing: r.trailing.clone(),
+        tone: r.tone,
+        muted: false,
+    });
+    let charts = ListRow {
+        key: CHARTS_KEY.to_string(),
+        section: Some(strings::SEC_CHARTS()),
+        title: strings::SEC_CHARTS().to_string(),
+        subtitle: strings::CHARTS_SUB().to_string(),
+        trailing: String::new(),
+        tone: Tone::Muted,
+        muted: false,
+    };
+    jobs.chain(std::iter::once(charts)).collect()
 }

@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Screenshots of the Inbox, Machine and Disk pages at 1440x900 against a fake breatherd (debug build,
-# driver feature). The app opens on Inbox; the Machine modes click to Mac first.
-# Usage: shots.sh <out-dir> [before|readme|stalled|disk|inbox]
+# Screenshots of the Machine and Disk pages at 1440x900 against a fake breatherd (debug build,
+# driver feature). The app opens on Mac.
+# Usage: shots.sh <out-dir> [before|readme|stalled|disk|disk-actions|themes]
 #   before: only overview, dark, saved as before-dark.png
-#   stalled: a running job that went quiet; its row (overview) and detail, dark and light
 #   readme: the Machine overview and the Disk overview, dark, for the README
+#   stalled: a running job that went quiet; its row (overview) and detail, dark and light
 #   disk: the Machine overview, then Disk overview, a Decide worktree, its delete prompt
-#   inbox: Inbox with a permission wait, a terminal session, a PR, the open seen group and
-#          the hidden repos, dark and light
+#   disk-actions: the Disk hero with a clean running and with its result, the caches card
+#          opened, Build folders with its entries, an entry's and the bulk prompt, a run's
+#          history page; dark and light
+#   themes: the Mac overview and the Disk page in every theme, dark and light
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 out="$(cd "${1:?out dir}" && pwd)"
@@ -17,44 +19,72 @@ cargo build -p breather-app --example shots --features driver
 bin=target/debug/examples/shots
 
 drive() {
-  GPUI_KIT_DRIVER=stdin GPUI_KIT_DRIVER_SIZE=1440x900 BREATHER_SHOTS_DATA="$1" "$bin"
+  GPUI_KIT_DRIVER=stdin GPUI_KIT_DRIVER_SIZE=1440x900 BREATHER_SHOTS_DATA="$1" \
+    BREATHER_THEME="${BREATHER_THEME:-grafit}" "$bin"
 }
 
-if [[ "$mode" == inbox ]]; then
-  # The fake sessions live under /Users/dev: the page shows their folders home-relative.
-  HOME=/Users/dev drive inbox <<EOF
+if [[ "$mode" == themes ]]; then
+  for theme in grafit teal kobalt terrakota mono pastel; do
+    BREATHER_THEME=$theme HOME=/Users/dev drive hour <<EOF
 wait 3000
 appearance dark
 wait 500
-screenshot $out/inbox-permission-dark.png
-click id:row-s:c21e
-wait 300
-screenshot $out/inbox-terminal-dark.png
-click id:row-pr:acme/api#12
-wait 300
-screenshot $out/inbox-pr-dark.png
-click id:row-seen
-wait 300
-screenshot $out/inbox-seen-dark.png
-click id:row-hidden-repos
-wait 300
-screenshot $out/inbox-hidden-dark.png
+screenshot $out/theme-$theme-mac-dark.png
+click id:folder-disk
+wait 800
+screenshot $out/theme-$theme-disk-dark.png
 appearance light
 wait 500
-screenshot $out/inbox-hidden-light.png
-click id:row-seen
-wait 300
-screenshot $out/inbox-seen-light.png
-click id:row-s:7f3a
-wait 300
-screenshot $out/inbox-permission-light.png
-click id:row-pr:acme/api#12
-wait 300
-screenshot $out/inbox-pr-light.png
-resize 800 900
-wait 800
-screenshot $out/inbox-narrow-light.png
+screenshot $out/theme-$theme-disk-light.png
 EOF
+  done
+  exit 0
+fi
+
+if [[ "$mode" == disk-actions ]]; then
+  for look in dark light; do
+    HOME=/Users/dev drive disk-run <<EOF
+wait 3000
+click id:folder-disk
+appearance $look
+wait 800
+screenshot $out/disk-running-$look.png
+click id:row-cat:build
+wait 600
+screenshot $out/disk-build-running-$look.png
+EOF
+    HOME=/Users/dev drive disk-result <<EOF
+wait 3000
+click id:folder-disk
+appearance $look
+wait 800
+screenshot $out/disk-result-$look.png
+click id:caches-more
+wait 400
+screenshot $out/disk-caches-open-$look.png
+click id:row-cat:build
+wait 600
+screenshot $out/disk-build-$look.png
+click id:entry-remove-1
+wait 300
+screenshot $out/disk-entry-confirm-$look.png
+click id:entry-no-1
+click id:disk-bulk
+wait 300
+screenshot $out/disk-bulk-confirm-$look.png
+click id:bulk-no
+click id:shell-back
+wait 400
+click id:row-cat:library
+wait 500
+screenshot $out/disk-library-$look.png
+click id:shell-back
+wait 400
+click id:disk-result-link
+wait 500
+screenshot $out/disk-log-$look.png
+EOF
+  done
   exit 0
 fi
 
@@ -62,7 +92,6 @@ if [[ "$mode" == disk ]]; then
   # The fake worktrees live under /Users/dev: the page shows them home-relative.
   HOME=/Users/dev drive hour <<EOF
 wait 3000
-click id:folder-mac
 appearance dark
 wait 500
 screenshot $out/machine-overview-dark.png
@@ -83,7 +112,6 @@ fi
 if [[ "$mode" == readme ]]; then
   HOME=/Users/dev drive hour <<EOF
 wait 3000
-click id:folder-mac
 appearance dark
 wait 800
 screenshot $out/machine.png
@@ -97,7 +125,6 @@ fi
 if [[ "$mode" == stalled ]]; then
   drive stalled <<EOF
 wait 3000
-click id:folder-mac
 appearance dark
 wait 500
 screenshot $out/stalled-overview-dark.png
@@ -117,7 +144,6 @@ fi
 if [[ "$mode" == before ]]; then
   drive hour <<EOF
 wait 3000
-click id:folder-mac
 appearance dark
 wait 500
 screenshot $out/before-dark.png
@@ -127,7 +153,6 @@ fi
 
 drive hour <<EOF
 wait 3000
-click id:folder-mac
 appearance dark
 wait 500
 screenshot $out/overview-dark.png
@@ -160,7 +185,6 @@ EOF
 
 drive 3min <<EOF
 wait 3000
-click id:folder-mac
 appearance dark
 wait 500
 screenshot $out/overview-dark-3min.png

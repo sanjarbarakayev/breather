@@ -58,6 +58,17 @@ impl Store {
 
     /// One-minute rows at or after `since_ms`, oldest first.
     pub fn minute_rows(&self, since_ms: i64) -> Result<Vec<MinuteRow>> {
+        let mut out = Vec::new();
+        self.for_each_minute_row(since_ms, |row| out.push(row))?;
+        Ok(out)
+    }
+
+    /// Streams the rows of `minute_rows` so a caller can aggregate without holding them all.
+    pub fn for_each_minute_row(
+        &self,
+        since_ms: i64,
+        mut each: impl FnMut(MinuteRow),
+    ) -> Result<()> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
             "SELECT ts_ms, zone, zone_reasons FROM samples_1m WHERE ts_ms >= ?1 ORDER BY ts_ms",
@@ -69,16 +80,15 @@ impl Store {
                 r.get::<_, Option<String>>(2)?,
             ))
         })?;
-        let mut out = Vec::new();
         for row in rows {
             let (ts_ms, zone, reasons) = row?;
-            out.push(MinuteRow {
+            each(MinuteRow {
                 ts_ms,
                 zone: enum_from_text::<Zone>(&zone)?,
                 reasons: reasons.as_deref().map(reasons_from_text),
             });
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -138,7 +148,6 @@ mod tests {
             tx.execute_batch(
                 "INSERT INTO settings (key, value) VALUES ('k', 'v');
                  INSERT INTO storage_reports (started_ms, finished_ms, json) VALUES (1, 2, '{}');
-                 INSERT INTO inbox_sessions (session_id, json) VALUES ('s', '{}');
                  INSERT INTO samples_10s VALUES (60000, 1, 1, 1, 1, 0, 'warn', 1, 1, 1, 1, 'yellow');
                  INSERT INTO samples_1m VALUES (60000, 1, 1, 1, 1, 0, 'warn', 1, 1, 1, 1, 'yellow');",
             )
@@ -160,7 +169,6 @@ mod tests {
             assert!(sample_columns(&store, table).contains(&"swapin_avg".to_owned()));
         }
         assert_eq!(count(&store, "storage_reports"), 1);
-        assert_eq!(count(&store, "inbox_sessions"), 1);
         assert_eq!(store.recent_runs(10).unwrap().len(), 1);
         assert_eq!(store.setting("k").unwrap().as_deref(), Some("v"));
     }
@@ -224,6 +232,38 @@ mod tests {
     }
 
     #[test]
+    fn streamed_store_rows_tally_like_the_slice() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("breatherd.db")).unwrap();
+        for (i, (zone, reasons)) in [
+            (Zone::Red, vec![ZoneReason::Swapins]),
+            (Zone::Red, vec![]),
+            (Zone::Green, vec![]),
+            (Zone::Yellow, vec![ZoneReason::AvailableYellow]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut s = sample(
+                60_000 * (i as i64 + 1) + 86_400_000 * (i as i64 / 2),
+                reasons,
+            );
+            s.zone = zone;
+            store.insert_sample(SampleTable::OneMinute, &s).unwrap();
+        }
+        let day_of = |ts: i64| ts.div_euclid(86_400_000);
+        let mut tally = crate::zone_history::ZoneTally::new(7, 1, &day_of);
+        store
+            .for_each_minute_row(0, |row| tally.push(&row))
+            .unwrap();
+        let rows = store.minute_rows(0).unwrap();
+        let streamed = tally.finish();
+        assert_eq!(streamed, crate::zone_history::days(&rows, 7, 1, &day_of));
+        assert_eq!(streamed.len(), 2);
+        assert_eq!(streamed[0].unrecorded_min, 1);
+    }
+
+    #[test]
     fn sample_round_trips_rates_and_reasons() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("breatherd.db")).unwrap();
@@ -254,6 +294,11 @@ mod tests {
             ]
         );
         assert_eq!(store.minute_rows(100_000).unwrap().len(), 1);
+        let mut streamed = Vec::new();
+        store
+            .for_each_minute_row(0, |row| streamed.push(row.ts_ms))
+            .unwrap();
+        assert_eq!(streamed, vec![60_000, 120_000]);
 
         let read = |table: &str| -> (String, f64, f64, f64) {
             store

@@ -27,10 +27,8 @@ with worktrees that agents leave behind.
 - **Cleans the disk safely.** It finds agent worktrees whose work is already merged, archives what they
   hold and removes them, and clears caches that rebuild themselves. Anything it cannot prove is safe is
   listed for you to decide.
-- **Keeps an Inbox of what waits for you.** Claude Code sessions stuck on a permission prompt or a
-  question, and GitHub pull requests that need your review or have changes requested.
 - **Shows it all in a menu bar app.** Live memory and CPU, what runs, what waits and why, with Stop,
-  Allow and Resume for each job.
+  Allow and Resume for each job. A second page shows the disk.
 
 Breather never rewrites a command, never moves it to the background and never kills work on its own.
 A queued command simply starts later, in the same shell, through Claude's normal permission flow.
@@ -68,6 +66,17 @@ claude plugin install breather@breather-local
 
 Restart your Claude sessions. Each new session starts with a short note on the Mac's state.
 
+### Update
+
+The plugin is now 0.3.0, with four hooks. If you have 0.2.0, pull the new code, run `bash install.sh`
+again, then:
+
+```sh
+claude plugin update breather@breather-local
+```
+
+Restart your Claude sessions afterwards.
+
 ### Uninstall
 
 ```sh
@@ -78,7 +87,7 @@ claude plugin marketplace remove breather-local
 
 Uninstalling stops both agents and removes the app, the launch agents and the `breather` link. Everything
 under `~/.breather` stays: the binaries, the job history and the cleanup archive. Delete that folder to
-remove them too.
+remove them too. Your settings stay in `~/Library/Application Support/Breather`.
 
 ## How the queue decides
 
@@ -101,19 +110,29 @@ Heavy commands that do not go through the Bash tool, such as those an MCP server
 line runs, cannot be queued. Breather notices them, flags them, and tells the session to use the Bash tool
 next time.
 
-## The Inbox
+## The app
 
-The app opens on the Inbox. It lists terminal Claude Code sessions that are waiting on a permission prompt
-or a question, and sends a notification when one has waited two minutes. The menu bar shows the count.
-Sessions come from the plugin's hooks, so update the plugin after an upgrade. Headless `claude -p` runs are
-never listed.
+The app has two pages: Mac, where it opens (Cmd-1), and Disk (Cmd-2). Cmd-K opens a palette with commands
+and themes.
 
-GitHub pull requests come from the GitHub CLI: install `gh` with Homebrew and sign in with
-`gh auth login`. Breather lists open PRs that request your review and your own PRs with changes requested,
-and checks every five minutes. Without `gh` the rest of the Inbox still works and shows "GitHub not
-connected". A repo you never want to see can be hidden from the PR page or with
-`breather inbox hide owner/repo` (`unhide` brings it back). Hiding only filters the Inbox; nothing changes
-on GitHub.
+The Mac page:
+
+- A hero with the current zone, the memory in use and the reason for the zone.
+- The queue, with rough estimates from how long each kind of job usually takes: "~4 s left" for a
+  running job, "starts in ~4 s" for a waiting one. A job past its usual time shows "longer than usual".
+- Jobs that need attention, recent runs, charts and the freeze switch.
+
+The Settings window (Cmd-,) has three tabs:
+
+- **Appearance:** six themes (Graphite and lime, Cobalt, Mono and orange, Pastel, Teal and night blue,
+  Terracotta), light, dark or system mode, a glass slider, and whether the sidebar opens wide or
+  collapsed.
+- **Language:** English (the default) or Uzbek.
+- **Notifications:** turn each one on or off: the Mac is in the red zone, a job stalls or waits more than
+  10 minutes, free disk drops below 20 GB. Notifications are sent only between 10:00 and 19:00.
+
+Settings also shows the version. A build whose commit is not on main adds `+commit` to it. The app's build
+number is the commit count.
 
 ## How the cleanup decides
 
@@ -128,8 +147,8 @@ GitButler's worktree folders. To scan other places, list them in `~/.breather/co
 roots = ["~/dev", "~/clients"]
 ```
 
-If that file cannot be read, Breather scans none of these folders until you fix it, so a typo can only
-make it find less.
+If that file cannot be read, or a folder is `/`, your home folder or one that contains it, Breather scans
+none of these folders until you fix it, so a mistake can only make it find less.
 
 Each worktree gets one of four verdicts:
 
@@ -146,7 +165,7 @@ Only folders that really rebuild themselves count as disposable: `node_modules`,
 and `bin`/`obj` only next to a .NET project file. Anything else that is ignored by git, such as `.tmp`, is
 treated as your work.
 
-Before anything is deleted, Breather checks every condition again on the spot and writes an archive under
+Before a worktree is deleted, Breather checks every condition again on the spot and writes an archive under
 `~/.breather/storage/archive`. For a worktree you delete yourself from the app, the archive holds a git
 bundle of commits that exist nowhere else, staged changes as patches, and local files. An automatic delete
 only ever removes a merged, clean worktree, so its archive is a short summary. HEAD is read again just before
@@ -156,8 +175,8 @@ be written, nothing is deleted. Breather never runs `git worktree prune`.
 A real clean, by hand or automatic, is refused until you have read a dry run and confirmed it with
 `breather storage reviewed`. Automatic cleanup is also off until you turn it on. When on, it runs daily at 13:00 and whenever free disk
 drops below 30 GB. Merged worktrees go on every run. Caches (`pnpm store prune`, the npm and uv caches, Docker
-build cache and dangling images, Xcode DerivedData, Playwright browser versions no project uses) are
-cleared only while free disk is under 40 GB.
+build cache and dangling images, Xcode DerivedData, Playwright browser versions no project uses, Next.js and
+Vite caches, the Stremio cache) are cleared only while free disk is under 40 GB.
 
 ```sh
 breather storage                  # the last report
@@ -165,7 +184,23 @@ breather storage clean --dry-run  # what would go; changes nothing
 breather storage reviewed         # confirm you read the dry run (off takes it back)
 breather storage clean            # clean now
 breather storage auto on          # turn automatic cleanup on (off turns it back off)
+breather storage remove --kind build-output <paths>  # or library-caches, derived-data
 ```
+
+### On the Disk page
+
+- While a cleanup or removal runs, the top card shows a moving bar, the time so far and Stop. Then it
+  shows the result for ten minutes, with a link to that run's history page.
+- Each cache has its own page. Pages with a folder list can be sorted by name, time untouched or size, and
+  each folder has Show in Finder.
+- Build folders, app caches and Xcode DerivedData entries can be removed one at a time, after you confirm.
+- One button removes everything untouched for 14 days or more in that category, at most 100 folders at
+  once, the largest first. It also asks first, needs a scan from the last 24 hours, and skips a folder
+  used since.
+- Removed cache folders are not archived, because they can be rebuilt or downloaded again. Each one is
+  checked again right before it is deleted, and is left alone if it is in use.
+- `breather storage remove` does the same from the terminal. It takes at most 100 full paths and does not
+  ask you to confirm.
 
 ## Commands
 
@@ -173,7 +208,7 @@ breather storage auto on          # turn automatic cleanup on (off turns it back
 breather status           # zone, memory, CPU, disk, running and waiting jobs
 breather jobs             # the queue, jobs outside it and the last 20 runs
 breather costs            # what each kind of job costs, per project
-breather zones            # how long the Mac spent in each zone, and why
+breather zones [--days N] # how long the Mac spent in each zone, and why (7 days by default)
 breather run -- <cmd>     # run any command through the queue
 breather allow <id>       # start a waiting job now
 breather stop <id>        # cancel a job, or pid:<n> for an outside process
@@ -183,12 +218,11 @@ breather freeze on|off    # pause outside heavy work in red, or only flag it
 
 ## Privacy
 
-Breather runs on your Mac, has no telemetry and needs no account of its own. Its only network traffic is
-the Inbox asking GitHub, through your signed-in `gh`, for pull requests that involve you; without `gh` it
-makes none.
+Breather runs on your Mac, has no telemetry and needs no account. It makes no network requests of its own.
 It reads process lists, memory statistics, git state, Claude Code's local session files and Claude
-Desktop's worktree records. For cleanup it runs your local `git`, `pnpm`, `npm` and `docker`. It keeps its
-history in a SQLite file under `~/.breather`.
+Desktop's worktree records. For cleanup it runs your local `git`, `pnpm`, `npm`, `uv` and `docker`. It keeps
+its history in a SQLite file under `~/.breather`, and your settings in
+`~/Library/Application Support/Breather`.
 
 ## Development
 

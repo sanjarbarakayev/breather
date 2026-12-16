@@ -5,7 +5,7 @@ use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSView, NSWind
 use objc2_foundation::MainThreadMarker;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-fn ns_window(window: &Window) -> Option<objc2::rc::Retained<NSWindow>> {
+pub(crate) fn ns_window(window: &Window) -> Option<objc2::rc::Retained<NSWindow>> {
     // The inherent `Window::window_handle` is GPUI's own, so name the trait.
     let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::AppKit(h) = handle.as_raw() else {

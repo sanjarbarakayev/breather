@@ -5,14 +5,22 @@ use gpui_kit::{component::ActiveTheme, prelude::*, *};
 
 use super::chart::{
     self, Chart, Rule, Series,
-    scale::{Frame, nice_top, ticks, window_ms},
+    scale::{self, Frame, nice_top, ticks, window_ms},
 };
+use super::eta;
 use super::model::{MachineModel, Metric, RowId};
-use super::module::{Confirm, JobAction, JobInfo, Machine, MachineState, RunsKey, parse_key};
+use super::module::{
+    CHARTS_KEY, Confirm, JobAction, JobInfo, Machine, MachineState, RunsKey, list_rows, parse_key,
+};
 use super::source::Link;
-use crate::format::{disk_gb, duration, gb, gb_num};
+use crate::format::{duration, gb, gb_num};
+use crate::module::{ListRow, Tone};
+use crate::shell::cards::{self, CardRow, Group, Progress};
 use crate::strings;
-use crate::theme::{self, Colors};
+use crate::theme::{
+    self, Colors,
+    hero::{self, Band, Hero},
+};
 use crate::toast;
 
 const GIB: f32 = 1_073_741_824.0;
@@ -33,9 +41,10 @@ pub fn page(machine: &Machine, row: &str, cx: &mut App) -> AnyElement {
     }
     let cx: &App = cx;
     let state = machine.state();
-    let body = match &info {
-        Some(info) => job(machine, &state, info, cx),
-        None => overview(machine, &state, cx),
+    let body = match (&info, id) {
+        (Some(info), _) => job(machine, &state, info, cx),
+        (None, RowId::Charts) => charts_page(machine, &state, cx),
+        (None, _) => overview(machine, &state, cx),
     };
     div()
         .id("machine-page")
@@ -74,9 +83,9 @@ fn banner(state: &MachineState, cx: &App) -> Option<AnyElement> {
     let text = match last_ok_ms {
         Some(ms) => {
             let ago = duration(u64::try_from(state.now_ms() - ms).unwrap_or(0));
-            format!("{}, {ago} {}", strings::BREATHERD_DOWN, strings::AGO)
+            format!("{}, {ago} {}", strings::BREATHERD_DOWN(), strings::AGO())
         }
-        None => strings::BREATHERD_DOWN.to_string(),
+        None => strings::BREATHERD_DOWN().to_string(),
     };
     let theme = cx.theme();
     Some(
@@ -94,11 +103,11 @@ fn banner(state: &MachineState, cx: &App) -> Option<AnyElement> {
 
 fn origin_name(origin: Origin) -> &'static str {
     match origin {
-        Origin::Claude => strings::ORIGIN_CLAUDE,
-        Origin::Editor => strings::ORIGIN_EDITOR,
-        Origin::GitHook => strings::ORIGIN_GIT_HOOK,
-        Origin::Terminal => strings::ORIGIN_TERMINAL,
-        Origin::Other => strings::ORIGIN_OTHER,
+        Origin::Claude => strings::ORIGIN_CLAUDE(),
+        Origin::Editor => strings::ORIGIN_EDITOR(),
+        Origin::GitHook => strings::ORIGIN_GIT_HOOK(),
+        Origin::Terminal => strings::ORIGIN_TERMINAL(),
+        Origin::Other => strings::ORIGIN_OTHER(),
     }
 }
 
@@ -127,7 +136,7 @@ fn confirm_bar(machine: &Machine, text: &'static str, cx: &App) -> AnyElement {
         .child(div().pr_2().child(theme::text(text, c.text)))
         .child(theme::quiet_button(
             "confirm-yes",
-            strings::CONFIRM,
+            strings::CONFIRM(),
             c.critical,
             move |_, _, cx| yes.confirm_yes(cx),
         ))
@@ -141,44 +150,36 @@ fn confirm_bar(machine: &Machine, text: &'static str, cx: &App) -> AnyElement {
                 .cursor_pointer()
                 .hover(move |d| d.bg(hover))
                 .on_click(move |_, _, cx| no.confirm_no(cx))
-                .child(theme::text(strings::CANCEL, c.text_muted)),
+                .child(theme::text(strings::CANCEL(), c.text_muted)),
         )
         .into_any_element()
 }
 
 // ---- overview -----------------------------------------------------------------
 
-fn zone_color(zone: Zone, c: &Colors) -> Hsla {
-    match zone {
-        Zone::Green => c.good,
-        Zone::Yellow => c.warning,
-        Zone::Red => c.critical,
-    }
-}
-
 fn zone_name(zone: Zone) -> &'static str {
     match zone {
-        Zone::Green => strings::ZONE_GREEN,
-        Zone::Yellow => strings::ZONE_YELLOW,
-        Zone::Red => strings::ZONE_RED,
+        Zone::Green => strings::ZONE_GREEN(),
+        Zone::Yellow => strings::ZONE_YELLOW(),
+        Zone::Red => strings::ZONE_RED(),
     }
 }
 
 fn pressure_name(p: Pressure) -> &'static str {
     match p {
-        Pressure::Normal => strings::PRESSURE_NORMAL,
-        Pressure::Warn => strings::PRESSURE_WARN,
-        Pressure::Critical => strings::PRESSURE_CRITICAL,
+        Pressure::Normal => strings::PRESSURE_NORMAL(),
+        Pressure::Warn => strings::PRESSURE_WARN(),
+        Pressure::Critical => strings::PRESSURE_CRITICAL(),
     }
 }
 
 /// `None` for a reason from a newer breatherd this app cannot name.
 fn reason_name(r: ZoneReason) -> Option<&'static str> {
     match r {
-        ZoneReason::Critical => Some(strings::REASON_CRITICAL),
-        ZoneReason::Swapins => Some(strings::REASON_SWAPINS),
-        ZoneReason::AvailableRed => Some(strings::REASON_AVAILABLE_RED),
-        ZoneReason::AvailableYellow => Some(strings::REASON_AVAILABLE_YELLOW),
+        ZoneReason::Critical => Some(strings::REASON_CRITICAL()),
+        ZoneReason::Swapins => Some(strings::REASON_SWAPINS()),
+        ZoneReason::AvailableRed => Some(strings::REASON_AVAILABLE_RED()),
+        ZoneReason::AvailableYellow => Some(strings::REASON_AVAILABLE_YELLOW()),
         ZoneReason::Unknown => None,
     }
 }
@@ -188,10 +189,10 @@ fn reason_name(r: ZoneReason) -> Option<&'static str> {
 fn zone_note(sample: &Sample) -> String {
     let meaning = match sample.zone {
         Zone::Green => {
-            return format!("{} {}", strings::PRESSURE, pressure_name(sample.pressure));
+            return format!("{} {}", strings::PRESSURE(), pressure_name(sample.pressure));
         }
-        Zone::Yellow => strings::ZONE_NOTE_YELLOW,
-        Zone::Red => strings::ZONE_NOTE_RED,
+        Zone::Yellow => strings::ZONE_NOTE_YELLOW(),
+        Zone::Red => strings::ZONE_NOTE_RED(),
     };
     match sample.zone_reasons.iter().find_map(|r| reason_name(*r)) {
         Some(name) => format!("{name}, {meaning}"),
@@ -199,47 +200,70 @@ fn zone_note(sample: &Sample) -> String {
     }
 }
 
-/// Zone (dot plus name, the colour never alone) and `zone_note`; free disk and
-/// the freeze control on the right, so the machine-wide control is always in view.
-fn status_line(sample: &Sample, freeze: AnyElement, c: &Colors) -> AnyElement {
-    let note = zone_note(sample);
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap_x_3()
-        .gap_y_2()
-        .child(
-            div()
-                .size(px(9.0))
-                .rounded_full()
-                .bg(zone_color(sample.zone, c)),
-        )
-        .child(
-            div()
-                .text_base()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(theme::text(zone_name(sample.zone), c.text)),
-        )
-        // Shrinkable, so a narrow pane wraps the reason instead of clipping it.
-        .child(div().min_w_0().child(theme::text(note, c.text_muted)))
-        .child(div().flex_1())
-        .child(
-            div()
-                .min_w_0()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_x_3()
-                .child(theme::text(strings::FACT_DISK, c.text_muted))
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(theme::text(disk_gb(sample.disk_free), c.text)),
-                )
-                .child(div().min_w_0().pl_3().child(freeze)),
-        )
-        .into_any_element()
+fn zone_tone(zone: Zone) -> Tone {
+    match zone {
+        Zone::Green => Tone::Good,
+        Zone::Yellow => Tone::Warn,
+        Zone::Red => Tone::Danger,
+    }
+}
+
+/// The page's opening field: zone (its name, the colour never alone), free memory, the
+/// reason, the other live figures, and free memory over the chart window as a band.
+/// The hero band spans exactly the points it draws, up to the hour breatherd keeps, so the line
+/// always reaches both edges of the field. The sample clock and the bucketed series differ,
+/// so the span comes from the series itself.
+fn band_span(runs: &[Vec<(i64, f32)>]) -> Option<(i64, i64)> {
+    let first = runs.iter().find_map(|r| r.first())?.0;
+    let last = runs.iter().rev().find_map(|r| r.last())?.0;
+    Some((first.max(last - scale::WINDOW_MS), last))
+}
+
+fn zone_hero(model: &MachineModel, last: &Sample, cx: &App) -> AnyElement {
+    // Used, the same figure as the sidebar and Activity Monitor; free (what the zone reads)
+    // goes in the line, and the band rises as memory fills.
+    let (free, _) = memory_header(last);
+    let total = last.mem_total as f32 / GIB;
+    let (rate, _) = swapin_header(last);
+    let runs: Vec<Vec<(i64, f32)>> = model
+        .series(Metric::MemUsed)
+        .into_iter()
+        .map(|run| run.into_iter().map(|(t, v)| (t, v / GIB)).collect())
+        .collect();
+    let mut hero = Hero::new(
+        zone_tone(last.zone),
+        zone_name(last.zone),
+        gb_num(last.mem_used),
+    );
+    hero.loud = last.zone == Zone::Red;
+    hero.title_size = px(88.0);
+    hero.unit = Some(format!("/ {total:.0} GB").into());
+    let note = zone_note(last);
+    let mut chars = note.chars();
+    let note: String = chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default();
+    hero.line = Some(format!("{free} GB {}. {note}", strings::FREE()).into());
+    hero.side = vec![
+        (
+            strings::CHART_SWAPIN().into(),
+            format!("{rate} MB/s").into(),
+        ),
+        (strings::CHART_CPU().into(), percent(last.cpu_p).into()),
+        (
+            strings::CHART_LOAD().into(),
+            format!("{:.1}", last.load1).into(),
+        ),
+    ];
+    hero.band = band_span(&runs).map(|(start_ms, end_ms)| Band {
+        runs,
+        start_ms,
+        end_ms,
+        min: 0.0,
+        max: last.mem_total as f32 / GIB,
+    });
+    hero::render(hero, cx)
 }
 
 /// The header number: large value, then a muted remainder such as the unit.
@@ -324,7 +348,7 @@ fn mib_per_s(pages: f32) -> f32 {
 /// The memory header: free memory, the plotted value, then the total as the sidebar shows it.
 fn memory_header(last: &Sample) -> (String, String) {
     let total = last.mem_total as f32 / GIB;
-    let rest = format!("GB {} / {total:.0} GB", strings::FREE);
+    let rest = format!("GB {} / {total:.0} GB", strings::FREE());
     (gb_num(last.mem_available), rest)
 }
 
@@ -333,7 +357,7 @@ fn swapin_header(last: &Sample) -> (String, String) {
     let rate = last
         .swapin_rate
         .map_or("\u{2013}".to_string(), |r| format!("{:.1}", mib_per_s(r)));
-    let rest = format!("MB/s, {} {}", strings::IN_SWAP, gb(last.swap_used));
+    let rest = format!("MB/s, {} {}", strings::IN_SWAP(), gb(last.swap_used));
     (rate, rest)
 }
 
@@ -370,7 +394,7 @@ fn charts(model: &MachineModel, oldest: i64, now: i64, last: &Sample, c: &Colors
     vec![
         Chart {
             id: "chart-memory",
-            title: strings::CHART_MEMORY,
+            title: strings::CHART_MEMORY(),
             value: div()
                 .flex()
                 .items_center()
@@ -391,20 +415,20 @@ fn charts(model: &MachineModel, oldest: i64, now: i64, last: &Sample, c: &Colors
                 Rule {
                     value: AVAILABLE_YELLOW,
                     color: c.warning,
-                    label: strings::RULE_YELLOW,
+                    label: strings::RULE_YELLOW(),
                     detail: None,
                 },
                 Rule {
                     value: AVAILABLE_RED,
                     color: c.critical,
-                    label: strings::RULE_RED,
+                    label: strings::RULE_RED(),
                     detail: None,
                 },
             ],
         },
         Chart {
             id: "chart-swapin",
-            title: strings::CHART_SWAPIN,
+            title: strings::CHART_SWAPIN(),
             value: big(rate, Some(swapin_rest), c).into_any_element(),
             series: vec![line(swapin, s1)],
             frame: Frame::new(now, window, 0.0, swapin_top),
@@ -414,27 +438,27 @@ fn charts(model: &MachineModel, oldest: i64, now: i64, last: &Sample, c: &Colors
             rules: vec![Rule {
                 value: swapin_red,
                 color: c.critical,
-                label: strings::RULE_RED,
+                label: strings::RULE_RED(),
                 detail: Some(mb_tick(swapin_red).into()),
             }],
         },
         Chart {
             id: "chart-cpu",
-            title: strings::CHART_CPU,
+            title: strings::CHART_CPU(),
             value: div()
                 .flex()
                 .items_center()
                 .gap_4()
-                .child(keyed(s1, strings::CPU_P, last.cpu_p, c))
-                .child(keyed(s2, strings::CPU_E, last.cpu_e, c))
+                .child(keyed(s1, strings::CPU_P(), last.cpu_p, c))
+                .child(keyed(s2, strings::CPU_E(), last.cpu_e, c))
                 .into_any_element(),
             series: vec![
                 Series {
-                    name: Some(strings::CPU_P),
+                    name: Some(strings::CPU_P()),
                     ..line(model.series(Metric::CpuP), s1)
                 },
                 Series {
-                    name: Some(strings::CPU_E),
+                    name: Some(strings::CPU_E()),
                     ..line(model.series(Metric::CpuE), s2)
                 },
             ],
@@ -446,7 +470,7 @@ fn charts(model: &MachineModel, oldest: i64, now: i64, last: &Sample, c: &Colors
         },
         Chart {
             id: "chart-load",
-            title: strings::CHART_LOAD,
+            title: strings::CHART_LOAD(),
             value: big(format!("{:.1}", last.load1), None, c).into_any_element(),
             series: vec![line(load, s1)],
             frame: Frame::new(now, window, 0.0, load_top),
@@ -468,17 +492,161 @@ fn cell() -> Div {
     d
 }
 
+/// What needs a look first, then what runs or waits, then what just finished, as in the
+/// mockup: failures, stalls and jobs held outside the queue count as needing a look.
+/// Row slots each job card keeps; recent work gets fewer so the page fits one screen.
+const SLOTS: usize = 3;
+const RECENT_SLOTS: usize = 2;
+
+fn job_groups(machine: &Machine, state: &MachineState, cx: &App) -> Vec<Group> {
+    let c = theme::colors(cx);
+    let mut attention = Vec::new();
+    let mut queue = Vec::new();
+    let mut recent = Vec::new();
+    let rows = list_rows(state);
+    // How long each job's kind usually takes, and how far each running one is.
+    let typical = |info: &JobInfo| {
+        state
+            .p90_p50(&(info.kind.clone(), info.project.clone()))
+            .map(|(_, p50)| p50)
+            .filter(|ms| *ms > 0)
+    };
+    let infos: Vec<Option<JobInfo>> = rows
+        .iter()
+        .map(|r| parse_key(&r.key).and_then(|id| state.job_info(&id)))
+        .collect();
+    let running = |r: &ListRow, info: &JobInfo| {
+        (r.section == Some(strings::SEC_RUNNING())).then(|| {
+            typical(info).map(|typical_ms| eta::Running {
+                ran_ms: info.started_ago_ms.unwrap_or(0),
+                typical_ms,
+            })
+        })
+    };
+    let running_left: Vec<Option<u64>> = rows
+        .iter()
+        .zip(&infos)
+        .filter_map(|(r, info)| info.as_ref().and_then(|i| running(r, i)))
+        .map(|run| run.and_then(|r| r.left_ms()))
+        .collect();
+    let mut ahead: Vec<Option<u64>> = Vec::new();
+    for (mut row, info) in rows.into_iter().zip(infos) {
+        let Some(info) = info else {
+            continue;
+        };
+        let action = info.actions.first().map(|a| action_button(machine, a, &c));
+        let mut progress = None;
+        if let Some(run) = running(&row, &info).flatten() {
+            row.trailing = match run.left_ms() {
+                Some(left) => strings::fill(strings::ETA_LEFT(), "time", duration(left)),
+                None => strings::ETA_LATE().to_string(),
+            };
+            let pct = (run.fraction() * 100.0).round() as u32;
+            let detail = strings::fill(strings::ETA_DETAIL(), "ran", duration(run.ran_ms));
+            let detail = strings::fill(&detail, "typical", duration(run.typical_ms));
+            progress = Some(Progress {
+                fraction: run.fraction(),
+                late: run.late(),
+                detail: strings::fill(&detail, "pct", pct),
+            });
+        } else if row.section == Some(strings::SEC_WAITING()) {
+            if let Some(wait) = eta::wait_ms(&running_left, &ahead) {
+                row.trailing = strings::fill(strings::ETA_START(), "time", duration(wait));
+            }
+            ahead.push(typical(&info));
+        }
+        let section = row.section;
+        let needs_look = section == Some(strings::SEC_OUTSIDE()) || row.tone == Tone::Danger;
+        let card_row = CardRow {
+            row,
+            action,
+            progress,
+        };
+        if needs_look {
+            attention.push(card_row);
+        } else if section == Some(strings::SEC_RUNNING()) || section == Some(strings::SEC_WAITING())
+        {
+            queue.push(card_row);
+        } else if section == Some(strings::SEC_RECENT()) {
+            recent.push(card_row);
+        }
+    }
+    // Fixed places and heights: the cards stay where the eye expects them as jobs move.
+    vec![
+        Group::new(Some(strings::SEC_ATTENTION()), attention)
+            .fixed(SLOTS, strings::ATTENTION_EMPTY()),
+        Group::new(Some(strings::SEC_QUEUE()), queue).fixed(SLOTS, strings::QUEUE_EMPTY()),
+        // Recent work is history: the newest rows show, the rest is not counted out.
+        Group::new(
+            Some(strings::SEC_RECENT()),
+            recent.into_iter().take(RECENT_SLOTS).collect(),
+        )
+        .wide()
+        .fixed(RECENT_SLOTS, strings::RECENT_EMPTY()),
+    ]
+}
+
+/// The charts page's own card, last on the overview.
+fn charts_group(state: &MachineState) -> Option<Group> {
+    let row = list_rows(state).into_iter().find(|r| r.key == CHARTS_KEY)?;
+    Some(
+        Group::new(
+            None,
+            vec![CardRow {
+                row,
+                action: None,
+                progress: None,
+            }],
+        )
+        .wide(),
+    )
+}
+
 fn overview(machine: &Machine, state: &MachineState, cx: &App) -> AnyElement {
     let snap = state.snapshot();
     let confirm = (state.confirm() == Some(&Confirm::Freeze))
-        .then(|| confirm_bar(machine, strings::CONFIRM_FREEZE, cx));
+        .then(|| confirm_bar(machine, strings::CONFIRM_FREEZE(), cx));
     let c = theme::colors(cx);
-    let page = div().flex_1().flex().flex_col().gap_4();
+    let page = div().flex().flex_col().gap(px(18.0));
     let Some(last) = snap.samples.last() else {
         return page
             .child(freeze_switch(machine, state, &c))
             .children(confirm)
             .into_any_element();
+    };
+    let groups = job_groups(machine, state, cx);
+    // The charts link and the machine-wide freeze share the last line, each a card.
+    let charts = charts_group(state).and_then(|g| cards::groups(vec![g], cx));
+    page.child(zone_hero(state.model(), last, cx))
+        .children(cards::groups(groups, cx))
+        .child(
+            div()
+                .flex()
+                .gap(px(14.0))
+                .children(charts.map(|ch| div().flex_1().min_w_0().child(ch)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(freeze_switch(machine, state, &c)),
+                ),
+        )
+        .children(confirm)
+        .into_any_element()
+}
+
+/// The live charts, one click from the overview.
+fn charts_page(machine: &Machine, state: &MachineState, cx: &App) -> AnyElement {
+    let snap = state.snapshot();
+    let c = theme::colors(cx);
+    let page = div().flex_1().flex().flex_col().gap_4().child(
+        div()
+            .text_size(px(22.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(theme::text(strings::SEC_CHARTS(), c.text)),
+    );
+    let Some(last) = snap.samples.last() else {
+        return page.into_any_element();
     };
     let mut grid = div()
         .flex_1()
@@ -489,15 +657,14 @@ fn overview(machine: &Machine, state: &MachineState, cx: &App) -> AnyElement {
     grid.style().align_content = Some(AlignContent::Stretch);
     let now = state.now_ms();
     let oldest = snap.samples.first().map_or(now, |s| s.ts_ms);
-    let grid = grid.children(
-        charts(state.model(), oldest, now, last, &c)
-            .into_iter()
-            .map(|ch| cell().child(chart::render(ch, machine.hover(), &c))),
-    );
-    page.child(status_line(last, freeze_switch(machine, state, &c), &c))
-        .children(confirm)
-        .child(grid)
-        .into_any_element()
+    page.child(
+        grid.children(
+            charts(state.model(), oldest, now, last, &c)
+                .into_iter()
+                .map(|ch| cell().child(chart::render(ch, machine.hover(), &c))),
+        ),
+    )
+    .into_any_element()
 }
 
 /// "Auto-freeze": a small track and knob, the name, and under it what it does and how
@@ -510,28 +677,29 @@ fn freeze_switch(machine: &Machine, state: &MachineState, c: &Colors) -> AnyElem
     let hint = if frozen > 0 {
         format!(
             "{}, {frozen} {}",
-            strings::FREEZE_HINT,
-            strings::FROZEN_COUNT
+            strings::FREEZE_HINT(),
+            strings::FROZEN_COUNT()
         )
     } else {
-        strings::FREEZE_HINT.to_string()
+        strings::FREEZE_HINT().to_string()
     };
     let toggle = machine.clone();
+    let hover_line = c.text_muted.opacity(0.5);
+    // The same switch as in Settings, in a card like the charts link beside it.
     let track = div()
-        .relative()
         .flex_none()
-        .w(px(30.0))
-        .h(px(18.0))
-        .rounded(px(9.0))
-        .bg(if on { c.series[0] } else { c.axis })
+        .w(px(42.0))
+        .h(px(24.0))
+        .p(px(2.0))
+        .rounded_full()
+        .flex()
+        .when(on, |d| d.justify_end())
+        .bg(if on { c.accent } else { c.sel })
         .child(
             div()
-                .absolute()
-                .top(px(2.0))
-                .left(px(if on { 14.0 } else { 2.0 }))
-                .size(px(14.0))
+                .size(px(20.0))
                 .rounded_full()
-                .bg(gpui_kit::white()),
+                .bg(if on { c.on_accent } else { c.text_muted }),
         );
     div()
         .id("freeze")
@@ -539,27 +707,40 @@ fn freeze_switch(machine: &Machine, state: &MachineState, c: &Colors) -> AnyElem
         .min_w_0()
         .flex()
         .items_center()
-        .gap_2()
-        .py_1p5()
+        .gap(px(14.0))
+        .min_h(px(48.0))
+        .px(px(18.0))
+        .py(px(6.0))
+        .rounded(px(16.0))
+        .bg(c.card)
+        .border_1()
+        .border_color(c.glass_line)
+        .when(known, |d| d.hover(move |d| d.border_color(hover_line)))
         .when(known, |d| {
             d.cursor_pointer()
                 .on_click(move |_, _, cx| toggle.set_freeze(!on, cx))
         })
         .when(!known, |d| d.opacity(0.5))
-        .child(track)
         .child(
             div()
+                .flex_1()
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .line_height(relative(1.25))
-                .child(theme::text(strings::FREEZE, c.text))
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(14.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(theme::text(strings::FREEZE(), c.text)),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .truncate()
                         .child(theme::text(hint, c.text_muted)),
                 ),
         )
+        .child(track)
         .into_any_element()
 }
 
@@ -584,17 +765,17 @@ fn action_button(machine: &Machine, action: &JobAction, c: &Colors) -> AnyElemen
     let accent = c.series[0];
     match action.clone() {
         JobAction::Stop { target, confirm } => {
-            theme::quiet_button("stop", strings::STOP, c.critical, move |_, _, cx| {
+            theme::quiet_button("stop", strings::STOP(), c.critical, move |_, _, cx| {
                 m.stop(target, confirm, cx)
             })
         }
         JobAction::Allow(id) => {
-            theme::quiet_button("allow", strings::ALLOW, accent, move |_, _, cx| {
+            theme::quiet_button("allow", strings::ALLOW(), accent, move |_, _, cx| {
                 m.allow(id, cx)
             })
         }
         JobAction::Resume(target) => {
-            theme::quiet_button("resume", strings::RESUME, accent, move |_, _, cx| {
+            theme::quiet_button("resume", strings::RESUME(), accent, move |_, _, cx| {
                 m.resume(target, cx)
             })
         }
@@ -603,71 +784,87 @@ fn action_button(machine: &Machine, action: &JobAction, c: &Colors) -> AnyElemen
 
 fn job(machine: &Machine, state: &MachineState, info: &JobInfo, cx: &App) -> AnyElement {
     let key: RunsKey = (info.kind.clone(), info.project.clone());
-    let title = match &info.project {
-        Some(p) => format!("{} / {p}", info.kind),
-        None => info.kind.clone(),
+    // A quiet running job needs a look; finished and queued ones are calm.
+    let tone = if info.stall.is_some() {
+        Tone::Warn
+    } else if info.started_ago_ms.is_some() && info.ran_ms.is_none() {
+        Tone::Normal
+    } else {
+        Tone::Muted
     };
-    let mut lines = vec![detail_line(strings::D_COMMAND, info.command.clone(), cx)];
+    let mut lead = Hero::new(
+        tone,
+        info.project.clone().unwrap_or_default(),
+        info.kind.clone(),
+    );
+    lead.title_size = px(34.0);
+    lead.line = info.stall.as_ref().map(|(reason, _)| reason.clone().into());
+    let mut lines = vec![detail_line(strings::D_COMMAND(), info.command.clone(), cx)];
     if let Some(cwd) = &info.cwd {
-        lines.push(detail_line(strings::D_FOLDER, cwd.clone(), cx));
+        lines.push(detail_line(strings::D_FOLDER(), cwd.clone(), cx));
     }
     if let Some(origin) = info.origin {
         lines.push(detail_line(
-            strings::D_ORIGIN,
+            strings::D_ORIGIN(),
             origin_name(origin).to_string(),
             cx,
         ));
     }
     if let Some(session) = &info.session {
-        lines.push(detail_line(strings::D_SESSION, session.clone(), cx));
+        lines.push(detail_line(strings::D_SESSION(), session.clone(), cx));
     }
     if let Some(id) = info.queue_id {
-        lines.push(detail_line(strings::D_QUEUE_ID, format!("#{id}"), cx));
+        lines.push(detail_line(strings::D_QUEUE_ID(), format!("#{id}"), cx));
     }
     if let Some(ms) = info.started_ago_ms {
-        let text = format!("{} {}", duration(ms), strings::AGO);
-        lines.push(detail_line(strings::D_STARTED, text, cx));
+        let text = format!("{} {}", duration(ms), strings::AGO());
+        lines.push(detail_line(strings::D_STARTED(), text, cx));
     }
     if let Some((reason, quiet_ms)) = &info.stall {
-        lines.push(detail_line(strings::D_STALL_REASON, reason.clone(), cx));
-        lines.push(detail_line(strings::D_STALL_QUIET, duration(*quiet_ms), cx));
+        lines.push(detail_line(strings::D_STALL_REASON(), reason.clone(), cx));
+        lines.push(detail_line(
+            strings::D_STALL_QUIET(),
+            duration(*quiet_ms),
+            cx,
+        ));
     }
     if let Some(ms) = info.waited_ms {
-        lines.push(detail_line(strings::D_WAITED, duration(ms), cx));
+        lines.push(detail_line(strings::D_WAITED(), duration(ms), cx));
     }
     if let Some(ms) = info.ran_ms {
-        lines.push(detail_line(strings::D_RAN, duration(ms), cx));
+        lines.push(detail_line(strings::D_RAN(), duration(ms), cx));
     }
     if let Some((p90, p50_ms)) = state.p90_p50(&key) {
-        lines.push(detail_line(strings::D_PEAK_P90, gb(p90), cx));
-        lines.push(detail_line(strings::D_DURATION_P50, duration(p50_ms), cx));
+        lines.push(detail_line(strings::D_PEAK_P90(), gb(p90), cx));
+        lines.push(detail_line(strings::D_DURATION_P50(), duration(p50_ms), cx));
     }
 
     let confirm = match state.confirm() {
         Some(Confirm::Stop(target)) if info.actions.iter().any(|a| a.targets(target)) => {
-            Some(confirm_bar(machine, strings::CONFIRM_STOP, cx))
+            Some(confirm_bar(machine, strings::CONFIRM_STOP(), cx))
         }
         _ => None,
     };
 
-    div()
-        .flex()
-        .flex_col()
-        .gap_4()
-        .child(
-            div()
-                .text_xl()
-                .child(theme::text(title, theme::colors(cx).text)),
-        )
-        .child(
-            div().flex().gap_2().children(
+    lead.title_size = px(44.0);
+    lead.action = (!info.actions.is_empty()).then(|| {
+        div()
+            .flex()
+            .gap_2()
+            .children(
                 info.actions
                     .iter()
                     .map(|a| action_button(machine, a, &theme::colors(cx))),
-            ),
-        )
+            )
+            .into_any_element()
+    });
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(18.0))
+        .child(hero::render(lead, cx))
         .children(confirm)
-        .child(div().flex().flex_col().gap_1p5().children(lines))
+        .child(theme::facts_card(lines, cx))
         .child(history(state.runs(&key), state.now_ms(), cx))
         .into_any_element()
 }
@@ -686,7 +883,7 @@ fn run_line(run: &FinishedRun, now_ms: i64, cx: &App) -> AnyElement {
         .child(
             div()
                 .w(px(150.0))
-                .child(muted(format!("{ago} {}", strings::AGO), cx)),
+                .child(muted(format!("{ago} {}", strings::AGO()), cx)),
         )
         .child(theme::text(
             format!("{ran}, {}", gb(run.peak)),
@@ -694,7 +891,7 @@ fn run_line(run: &FinishedRun, now_ms: i64, cx: &App) -> AnyElement {
         ))
         .children(failed.map(|code| {
             theme::text(
-                format!("{} {code}", strings::FAILED),
+                format!("{} {code}", strings::FAILED()),
                 theme::colors(cx).critical,
             )
         }))
@@ -702,22 +899,27 @@ fn run_line(run: &FinishedRun, now_ms: i64, cx: &App) -> AnyElement {
 }
 
 fn history(runs: Option<&[FinishedRun]>, now_ms: i64, cx: &App) -> AnyElement {
-    let body = match runs {
-        Some(runs) if !runs.is_empty() => div()
-            .flex()
-            .flex_col()
-            .gap_1p5()
-            .children(runs.iter().map(|r| run_line(r, now_ms, cx)))
-            .into_any_element(),
-        _ => muted(strings::D_NO_RUNS, cx).into_any_element(),
+    // A card like the facts above it, titled like every other card group.
+    let lines = match runs {
+        Some(runs) if !runs.is_empty() => runs.iter().map(|r| run_line(r, now_ms, cx)).collect(),
+        _ => vec![muted(strings::D_NO_RUNS(), cx).into_any_element()],
     };
     div()
         .id("history")
         .flex()
         .flex_col()
-        .gap_2()
-        .child(muted(strings::D_LAST_RUNS, cx))
-        .child(body)
+        .gap(px(8.0))
+        .child(
+            div()
+                .px(px(6.0))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(theme::text(
+                    strings::D_LAST_RUNS(),
+                    theme::colors(cx).text_muted,
+                )),
+        )
+        .child(theme::facts_card(lines, cx))
         .into_any_element()
 }
 

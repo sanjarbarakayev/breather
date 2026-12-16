@@ -5,7 +5,9 @@
 pub mod archive;
 pub mod clean;
 pub mod facts;
+mod pool;
 pub mod report;
 pub mod sessions;
 pub mod tools;
+pub mod trace;
 pub mod verdict;

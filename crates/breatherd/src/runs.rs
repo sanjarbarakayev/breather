@@ -81,7 +81,7 @@ pub enum FromClient {
 /// What a run stream's reader thread and the user's Stop leave for the stream.
 #[derive(Default)]
 pub struct RunMail {
-    pub inbox: VecDeque<FromClient>,
+    pub mailbox: VecDeque<FromClient>,
     pub stop: bool,
     /// The stream has handled the client's `Started`, verified or not.
     pub reported: bool,
@@ -213,7 +213,7 @@ pub fn notices(hub: &Hub, session: &str, tool_use_id: Option<&str>) -> Response 
 fn post(hub: &Hub, id: u64, msg: FromClient) {
     let mut st = hub.lock();
     if let Some(mail) = st.runs.get_mut(&id) {
-        mail.inbox.push_back(msg);
+        mail.mailbox.push_back(msg);
         hub.changed.notify_all();
     }
 }
@@ -463,7 +463,7 @@ impl Run {
             return false;
         };
         let stop = mail.stop;
-        let msgs: Vec<FromClient> = mail.inbox.drain(..).collect();
+        let msgs: Vec<FromClient> = mail.mailbox.drain(..).collect();
         for msg in msgs {
             match msg {
                 FromClient::Started(child) => {

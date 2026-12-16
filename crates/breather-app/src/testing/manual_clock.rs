@@ -2,7 +2,6 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-use crate::inbox::source::Ask;
 use crate::machine::source::{Action, Clock};
 
 /// How often a waiting `recv` looks at the action channel; real time, test-only.
@@ -70,10 +69,6 @@ impl Clock for ManualClock {
 
     fn recv(&self, actions: &Receiver<Action>, d: Duration) -> Result<Action, RecvTimeoutError> {
         self.wait_on(actions, d)
-    }
-
-    fn recv_inbox(&self, asks: &Receiver<Ask>, d: Duration) -> Result<Ask, RecvTimeoutError> {
-        self.wait_on(asks, d)
     }
 }
 

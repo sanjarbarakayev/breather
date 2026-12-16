@@ -57,6 +57,18 @@ impl Git<'_> {
     }
 }
 
+/// `rel` (a folder of the checkout `repo`) is git-ignored and holds no tracked file;
+/// `None` when git cannot tell. Force-added files make an ignored folder tracked.
+pub(crate) fn ignored_untracked(git: &Git, repo: &Path, rel: &str) -> Option<bool> {
+    match git.code(repo, &["check-ignore", "-q", "--", rel])? {
+        (0, _) => {}
+        (1, _) => return Some(false),
+        _ => return None,
+    }
+    let tracked = git.raw(repo, &["ls-files", "-z", "--", rel])?;
+    Some(tracked.is_empty())
+}
+
 /// `refs/remotes/origin/HEAD`'s target, else `origin/main`, else local `main`.
 pub(super) fn base_ref(git: &Git, repo: &Path) -> Option<String> {
     let exists = |r: &str| {

@@ -135,7 +135,6 @@ mod tests {
             sample: None,
             jobs: Vec::new(),
             queue: QueueView::default(),
-            inbox: Default::default(),
         };
         let reply = status.clone();
         fake.answer(move |req| matches!(req, Request::Status).then(|| reply.clone()));

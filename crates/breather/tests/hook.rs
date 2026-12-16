@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use breather::client;
-use breather_proto::{JobRef, Request, Response, RunContext, read_frame};
+use breather_proto::{JobRef, Request, Response, RunContext};
 use common::{Daemon, GREEN, RED, eventually};
 use serde_json::{Value, json};
 
@@ -166,7 +166,7 @@ fn released(d: &Daemon) -> bool {
     })
 }
 
-/// A socket that accepts and never answers; tells what was sent to it.
+/// A socket that accepts and never answers; tells whether anything connected.
 struct Silent {
     listener: UnixListener,
 }
@@ -178,20 +178,11 @@ impl Silent {
         Self { listener }
     }
 
-    /// Every request sent so far; the hooks wrote them before giving up on an answer.
-    fn requests(&self) -> Vec<Request> {
-        let mut out = Vec::new();
-        loop {
-            match self.listener.accept() {
-                Ok((mut stream, _)) => {
-                    // The hook has exited, so the frame is buffered and EOF follows it. A read
-                    // timeout cannot be set here: macOS refuses it on a socket whose peer closed.
-                    stream.set_nonblocking(false).unwrap();
-                    out.push(read_frame(&mut stream).unwrap());
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => return out,
-                Err(e) => panic!("{e}"),
-            }
+    fn connected(&self) -> bool {
+        match self.listener.accept() {
+            Ok(_) => true,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => false,
+            Err(e) => panic!("{e}"),
         }
     }
 }
@@ -350,7 +341,7 @@ fn contexts_reach_the_queue() {
 }
 
 #[test]
-fn plan_light_wrapped_and_other_tools_only_report() {
+fn plan_light_wrapped_and_other_tools_make_no_socket_call() {
     let dir = tempfile::tempdir().unwrap();
     let silent = Silent::bind(dir.path());
     let (_p, cwd) = project();
@@ -366,14 +357,8 @@ fn plan_light_wrapped_and_other_tools_only_report() {
         other_tool,
         no_session,
     ] {
-        let reports = input.get("session_id").map_or(0, |_| 1);
         assert_eq!(env.pre(&input), Value::Null, "{input}");
-        let sent = silent.requests();
-        assert_eq!(sent.len(), reports, "{input}");
-        assert!(
-            sent.iter().all(|r| matches!(r, Request::InboxReport(_))),
-            "{input}"
-        );
+        assert!(!silent.connected(), "{input}");
     }
 }
 
@@ -634,158 +619,4 @@ fn record_writes_input_without_transcript_or_tool_input() {
     assert!(saved.get("transcript_path").is_none());
     assert!(saved.get("tool_input").is_none());
     assert_eq!(saved["tool_name"], "Bash");
-}
-
-/// (fixture, `breather hook` argument): doc-shaped inputs, one per event and notification type.
-const INBOX_FIXTURES: [(&str, &str); 13] = [
-    ("inbox-session-start.json", "session-start"),
-    ("inbox-permission-request.json", "permission-request"),
-    ("inbox-notification-permission-prompt.json", "notification"),
-    ("inbox-notification-idle-prompt.json", "notification"),
-    ("inbox-notification-elicitation-dialog.json", "notification"),
-    ("inbox-notification-auth-success.json", "notification"),
-    ("inbox-user-prompt-submit.json", "user-prompt-submit"),
-    ("inbox-pre-tool-use.json", "pre-tool-use"),
-    ("inbox-pre-tool-use-subagent.json", "pre-tool-use"),
-    ("inbox-post-tool-use.json", "post-tool-use"),
-    ("inbox-post-tool-use-failure.json", "post-tool-use-failure"),
-    ("inbox-stop.json", "stop"),
-    ("inbox-session-end.json", "session-end"),
-];
-const NEW_EVENTS: [&str; 5] = [
-    "permission-request",
-    "notification",
-    "user-prompt-submit",
-    "stop",
-    "session-end",
-];
-
-/// Exit 0, nothing on stdout or stderr: PermissionRequest output could read as a decision.
-fn assert_silent(out: &Output, took: Duration, what: &str) {
-    assert_eq!(out.status.code(), Some(0), "{what}: {out:?}");
-    assert!(out.stdout.is_empty(), "{what}: {out:?}");
-    assert!(out.stderr.is_empty(), "{what}: {out:?}");
-    assert!(took < Duration::from_secs(1), "{what}: {took:?}");
-}
-
-#[test]
-fn inbox_hooks_are_silent_and_fast_when_breatherd_is_down_or_stuck() {
-    let (_p, cwd) = project();
-    let inputs: Vec<(String, &str)> = INBOX_FIXTURES
-        .iter()
-        .filter(|(_, arg)| NEW_EVENTS.contains(arg))
-        .map(|(name, arg)| (fixture(name, &cwd).to_string(), *arg))
-        .collect();
-    let empty = tempfile::tempdir().unwrap();
-    let down = Env::new(empty.path());
-    for (input, arg) in &inputs {
-        let (out, took) = down.hook(arg, input);
-        assert_silent(&out, took, &format!("down {arg}"));
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let silent = Silent::bind(dir.path());
-    let stuck = Env::new(dir.path());
-    for (input, arg) in &inputs {
-        let (out, took) = stuck.hook(arg, input);
-        assert_silent(&out, took, &format!("stuck {arg}"));
-        assert!(
-            matches!(silent.requests().as_slice(), [Request::InboxReport(_)]),
-            "{arg}"
-        );
-    }
-    for (input, arg) in [
-        ("{", "stop"),
-        ("[1]", "permission-request"),
-        ("", "notification"),
-    ] {
-        let (out, took) = stuck.hook(arg, input);
-        assert_silent(&out, took, &format!("malformed {arg}"));
-    }
-}
-
-/// `PostToolUseFailure` -> `post_tool_use_failure`, as breather-proto names the event.
-fn snake(name: &str) -> String {
-    name.chars().fold(String::new(), |mut acc, c| {
-        if c.is_uppercase() && !acc.is_empty() {
-            acc.push('_');
-        }
-        acc.push(c.to_ascii_lowercase());
-        acc
-    })
-}
-
-fn shapes(d: &Daemon) -> Vec<Value> {
-    std::fs::read_to_string(d.home().join("logs/inbox-shapes.jsonl"))
-        .unwrap_or_default()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect()
-}
-
-#[test]
-fn inbox_hooks_report_to_breatherd() {
-    let d = daemon(GREEN);
-    let (_p, cwd) = project();
-    let env = Env::new(d.home());
-    assert_eq!(
-        client::request(
-            &d.sock(),
-            &Request::InboxRecord {
-                enabled: Some(true)
-            }
-        )
-        .unwrap(),
-        Response::InboxRecord { enabled: true }
-    );
-    for (i, (name, arg)) in INBOX_FIXTURES.iter().enumerate() {
-        let input = fixture(name, &cwd);
-        let (out, took) = env.hook(arg, &input.to_string());
-        if NEW_EVENTS.contains(arg) {
-            assert_silent(&out, took, name);
-        } else {
-            assert_eq!(out.status.code(), Some(0), "{name}");
-        }
-        let lines = shapes(&d);
-        assert_eq!(lines.len(), i + 1, "{name}");
-        let line = &lines[i];
-        assert_eq!(
-            line["event"],
-            snake(input["hook_event_name"].as_str().unwrap()),
-            "{name}"
-        );
-        let mut keys: Vec<String> = input.as_object().unwrap().keys().cloned().collect();
-        keys.sort();
-        assert_eq!(line["keys"], json!(keys), "{name}");
-        assert_eq!(
-            line["notification_type"], input["notification_type"],
-            "{name}"
-        );
-        assert_eq!(line["tool_name"], input["tool_name"], "{name}");
-        assert_eq!(
-            line["subagent"],
-            json!(input.get("agent_id").is_some()),
-            "{name}"
-        );
-    }
-    assert_eq!(reserved(&d), None, "no tool here is a heavy Bash call");
-}
-
-#[test]
-fn non_bash_post_asks_no_notices() {
-    let d = daemon(GREEN);
-    let (_p, cwd) = project();
-    d.push_notice(MAIN_SESSION, "for the next Bash call");
-    let env = Env::new(d.home());
-    for (name, event) in [
-        ("inbox-post-tool-use.json", "post-tool-use"),
-        ("inbox-post-tool-use-failure.json", "post-tool-use-failure"),
-    ] {
-        let input = fixture(name, &cwd).to_string();
-        assert_eq!(run_json(env.hook(event, &input).0), Value::Null, "{name}");
-    }
-    let bash = fixture("post.json", &cwd).to_string();
-    assert_eq!(
-        context(&run_json(env.hook("post-tool-use", &bash).0)),
-        "for the next Bash call"
-    );
 }

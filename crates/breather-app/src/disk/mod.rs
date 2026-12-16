@@ -1,6 +1,9 @@
+pub mod category;
 pub mod facts;
 pub mod inflight;
 pub mod model;
 pub mod module;
+pub mod outcome;
+pub mod reveal;
 pub mod source;
 pub mod views;

@@ -12,21 +12,29 @@ use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui_kit::{AnyElement, App, AppContext, Context, Entity, Subscription, Window};
 
+use super::category::{Bulk, Sort};
 use super::inflight;
-use super::model::{DiskModel, RowId, key, parse_key};
+use super::model::{DiskModel, RowId, RunResult, key, parse_key};
 use super::source::{Ask, Data, Event, Reply, Source, SpaceFn, disk_space};
 use super::views;
 use crate::machine::source::{Clock, RealClock};
 use crate::module::{Command, FolderEntry, FolderIcon, ListRow, Module, Tone};
 use crate::shell::Shell;
-use crate::strings::{self, fill};
+use crate::strings::{self, disk_actions as t, fill};
 use crate::toast::{self, Toasts};
+
+mod remove;
+
+/// While a run is on or its result shows, the page redraws this often: the elapsed time
+/// ticks and the result leaves on time.
+const TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Keep keeps a worktree off the decide list this long.
 pub const KEEP_MS: i64 = 30 * 86_400_000;
 
 // A disk: a cylinder with one band, stroked in the text colour.
-const DISK_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="6" rx="7" ry="2.5"/><path d="M5 6v12c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5V6"/><path d="M5 12c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5"/></svg>"#;
+/// Phosphor Icons (MIT, see assets/icons/LICENSE).
+const DISK_ICON: &[u8] = include_bytes!("../../assets/icons/database-duotone.svg");
 
 pub struct DiskState {
     tx: Sender<Ask>,
@@ -40,6 +48,17 @@ pub struct DiskState {
     toasts: Toasts,
     /// Every Decide row is listed, not only the largest.
     expanded: bool,
+    /// The caches card lists every category, not only the first rows.
+    caches_open: bool,
+    /// One entry whose removal waits for a second click.
+    confirm_entry: Option<String>,
+    /// The bulk removal waiting for a yes, exactly as it will be sent.
+    confirm_bulk: Option<Bulk>,
+    ticking: bool,
+    /// Each category page's entry order, for this app session.
+    sorts: Vec<(breather_proto::storage::CategoryKind, Sort)>,
+    /// The Disk folder is in view: only then does the page tick.
+    shown: bool,
     changed: bool,
 }
 
@@ -66,8 +85,48 @@ impl DiskState {
             confirm_clean: false,
             toasts: Toasts::default(),
             expanded: false,
+            caches_open: false,
+            confirm_entry: None,
+            confirm_bulk: None,
+            ticking: false,
+            sorts: Vec::new(),
+            shown: false,
             changed: false,
         }
+    }
+
+    /// The page's clock: elapsed times and the result's ten minutes follow it.
+    pub fn now_ms(&self) -> i64 {
+        self.clock.now_ms()
+    }
+
+    pub fn result(&self) -> Option<RunResult> {
+        self.model.result(self.now_ms())
+    }
+
+    pub fn sort(&self, kind: breather_proto::storage::CategoryKind) -> Sort {
+        self.sorts
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map(|(_, s)| *s)
+            .unwrap_or_default()
+    }
+
+    pub fn caches_open(&self) -> bool {
+        self.caches_open
+    }
+
+    pub fn confirm_entry(&self) -> Option<&str> {
+        self.confirm_entry.as_deref()
+    }
+
+    pub fn confirm_bulk(&self) -> Option<&Bulk> {
+        self.confirm_bulk.as_ref()
+    }
+
+    /// Something in view changes by the second; the sidebar shows nothing that ticks.
+    fn live(&self) -> bool {
+        self.shown && (self.model.running().is_some() || self.result().is_some())
     }
 
     pub fn model(&self) -> &DiskModel {
@@ -130,18 +189,28 @@ impl DiskState {
                 {
                     self.confirm = None;
                 }
+                // A removal waits for a yes only while its entry is still listed.
+                if let Some(path) = &self.confirm_entry
+                    && !self
+                        .model
+                        .caches()
+                        .iter()
+                        .any(|c| c.entries.iter().any(|e| &e.path == path))
+                {
+                    self.confirm_entry = None;
+                }
                 None
             }
             Event::Reply(verb, reply) => Some(match reply {
                 Reply::Started => started_text(&verb).to_string(),
                 Reply::Busy => inflight::busy_text(self.model.running()),
-                Reply::Refused(msg) => fill(strings::REFUSED, "msg", msg),
-                Reply::Down => strings::BREATHERD_DOWN.to_string(),
+                Reply::Refused(msg) => fill(strings::REFUSED(), "msg", msg),
+                Reply::Down => strings::BREATHERD_DOWN().to_string(),
             }),
             Event::Stopped(reply) => Some(match reply {
-                Reply::Started | Reply::Busy => strings::RUN_STOPPED.to_string(),
-                Reply::Refused(msg) => fill(strings::REFUSED, "msg", msg),
-                Reply::Down => strings::BREATHERD_DOWN.to_string(),
+                Reply::Started | Reply::Busy => strings::RUN_STOPPED().to_string(),
+                Reply::Refused(msg) => fill(strings::REFUSED(), "msg", msg),
+                Reply::Down => strings::BREATHERD_DOWN().to_string(),
             }),
         }
     }
@@ -163,13 +232,14 @@ impl DiskState {
 
 fn started_text(verb: &StorageVerb) -> &'static str {
     match verb {
-        StorageVerb::Scan | StorageVerb::Clean => strings::CLEAN_STARTED,
-        StorageVerb::DryRun => strings::REVIEW_STARTED,
+        StorageVerb::Scan | StorageVerb::Clean => strings::CLEAN_STARTED(),
+        StorageVerb::DryRun => strings::REVIEW_STARTED(),
         StorageVerb::Act { action, .. } => match action {
-            Action::Delete => strings::DELETE_STARTED,
-            Action::Lighten => strings::LIGHTEN_STARTED,
-            Action::Keep { .. } => strings::KEEP_STARTED,
+            Action::Delete => strings::DELETE_STARTED(),
+            Action::Lighten => strings::LIGHTEN_STARTED(),
+            Action::Keep { .. } => strings::KEEP_STARTED(),
         },
+        StorageVerb::Remove { .. } => t::REMOVE_STARTED(),
     }
 }
 
@@ -196,7 +266,52 @@ impl Disk {
         if let Some(text) = toast {
             self.show_toast(text, cx);
         }
+        self.tick(cx);
         self.changed(cx);
+    }
+
+    /// The page ticks only in view; coming back redraws it at once with the time now.
+    pub fn set_shown(&self, on: bool, cx: &mut App) {
+        self.state.borrow_mut().shown = on;
+        if on {
+            self.tick(cx);
+            self.changed(cx);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ticking(&self) -> bool {
+        self.state.borrow().ticking
+    }
+
+    /// Redraws every second while the page has something live; stops on its own after.
+    fn tick(&self, cx: &mut App) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.ticking || !state.live() {
+                return;
+            }
+            state.ticking = true;
+        }
+        let this = self.clone();
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let go = cx.update(|cx| {
+                    let live = this.state.borrow().live();
+                    if !live {
+                        this.state.borrow_mut().ticking = false;
+                    }
+                    // The last tick redraws too, so a result leaves on time.
+                    this.changed(cx);
+                    live
+                });
+                if !go {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn show_toast(&self, text: String, cx: &mut App) {
@@ -219,7 +334,7 @@ impl Disk {
 
     fn ask(&self, ask: Ask, cx: &mut App) {
         if self.state.borrow().tx.send(ask).is_err() {
-            self.show_toast(strings::BREATHERD_DOWN.to_string(), cx);
+            self.show_toast(strings::BREATHERD_DOWN().to_string(), cx);
         }
     }
 
@@ -366,18 +481,23 @@ impl Module for DiskModule {
     fn folder(&self) -> FolderEntry {
         FolderEntry {
             id: "disk",
-            label: strings::FOLDER_DISK,
+            label: strings::FOLDER_DISK(),
             icon: FolderIcon::Svg(DISK_ICON),
             badge: self.disk.state().model().badge(),
             badge_tone: Tone::Warn,
             status: None,
             footer: None,
+            value: self.disk.state().model().free().map(crate::format::size),
             pinned_bottom: true,
         }
     }
 
     fn rows(&self) -> Vec<ListRow> {
         self.disk.state().rows()
+    }
+
+    fn overview_key(&self) -> Option<&'static str> {
+        Some("overview")
     }
 
     fn detail(&self, row: &str, _window: &mut Window, cx: &mut App) -> AnyElement {
@@ -398,11 +518,17 @@ impl Module for DiskModule {
         Some(cx.observe(&self.disk.pulse, |shell, _, cx| shell.module_changed(cx)))
     }
 
-    /// The full Decide list folds again on "Show less" or once the selection leaves it.
+    /// The full Decide list folds again on "Show less" or once the selection leaves it;
+    /// a removal waiting for a yes is dropped when its page is left.
     fn row_selected(&self, row: &str, cx: &mut App) {
         if !matches!(parse_key(row), RowId::Item(_)) {
             self.disk.set_expanded(false, cx);
         }
+        self.disk.leave_category(cx);
+    }
+
+    fn shown(&self, on: bool, cx: &mut App) {
+        self.disk.set_shown(on, cx);
     }
 
     fn follow_row(&self, selected: &str) -> Option<String> {

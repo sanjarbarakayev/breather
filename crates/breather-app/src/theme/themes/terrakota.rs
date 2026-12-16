@@ -1,0 +1,110 @@
+//! Terracotta: warm earth tones; red leans rose so it never reads as the accent.
+//! Colours with alpha (`tint`, `glass`, `glass_line`) are 0xRRGGBBAA; the rest 0xRRGGBB.
+
+use crate::theme::def::{FieldDef, Fields, Set, ThemeDef};
+
+pub const THEME: ThemeDef = ThemeDef {
+    id: "terrakota",
+    name: crate::strings::uz::THEME_TERRAKOTA,
+    name_en: crate::strings::en::THEME_TERRAKOTA,
+    dark: Set {
+        bg: 0x1a130f,
+        pane: 0x1f1712,
+        rail: 0x17110d,
+        line: 0x33271f,
+        ink: 0xf6efe9,
+        muted: 0xb5a498,
+        faint: 0x7c6c61,
+        grid: 0x2a2019,
+        axis: 0x3a2d24,
+        sel: 0x33261e,
+        tip_bg: 0x241b15,
+        tint: 0x1c1411c2,
+        glass: 0xfff0e610,
+        glass_line: 0xfff0e614,
+        card: 0x231a15,
+        accent: 0xef7d4e,
+        on_accent: 0x2a0e02,
+        series: [0xef7d4e, 0x9cc796],
+        good: 0x8fc08b,
+        warning: 0xe8c13a,
+        critical: 0xe8506f,
+        fields: Fields {
+            good: FieldDef {
+                from: 0xa6d19f,
+                to: 0x6fa982,
+                ink: 0x0d2412,
+            },
+            warning: FieldDef {
+                from: 0xf2c84e,
+                to: 0xdba52a,
+                ink: 0x2a1d00,
+            },
+            critical: FieldDef {
+                from: 0xf07088,
+                to: 0xe0587a,
+                ink: 0x2b0410,
+            },
+            accent: FieldDef {
+                from: 0xef7d4e,
+                to: 0xd9653a,
+                ink: 0x2a0e02,
+            },
+            muted: FieldDef {
+                from: 0x2a2019,
+                to: 0x2a2019,
+                ink: 0xf6efe9,
+            },
+        },
+    },
+    light: Set {
+        bg: 0xf7f3ef,
+        pane: 0xf1ebe5,
+        rail: 0xebe4dd,
+        line: 0xe2d8cf,
+        ink: 0x241a15,
+        muted: 0x6f5f55,
+        faint: 0x988679,
+        grid: 0xebe3dc,
+        axis: 0xd9cdc3,
+        sel: 0xeadfd5,
+        tip_bg: 0xffffff,
+        tint: 0xf7f3efe0,
+        glass: 0xffffff99,
+        glass_line: 0x0000000f,
+        card: 0xfffdfb,
+        accent: 0xb84a20,
+        on_accent: 0xffffff,
+        series: [0xb84a20, 0x4f8a5c],
+        good: 0x3f7a4c,
+        warning: 0x8a6c00,
+        critical: 0xb8304f,
+        fields: Fields {
+            good: FieldDef {
+                from: 0xa6d19f,
+                to: 0x6fa982,
+                ink: 0x0d2412,
+            },
+            warning: FieldDef {
+                from: 0xf2c84e,
+                to: 0xdba52a,
+                ink: 0x2a1d00,
+            },
+            critical: FieldDef {
+                from: 0xf07088,
+                to: 0xe0587a,
+                ink: 0x2b0410,
+            },
+            accent: FieldDef {
+                from: 0xef7d4e,
+                to: 0xd9653a,
+                ink: 0x2a0e02,
+            },
+            muted: FieldDef {
+                from: 0xebe4dd,
+                to: 0xebe4dd,
+                ink: 0x241a15,
+            },
+        },
+    },
+};

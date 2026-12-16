@@ -52,7 +52,6 @@ impl Daemon {
             db: dir.path().join("breatherd.db"),
             heavy: dir.path().join("heavy.toml"),
             sessions: dir.path().join("sessions"),
-            desktop_sessions: dir.path().join("desktop"),
         };
         let opts = DaemonOpts {
             test_memory: Some(memory.clone()),

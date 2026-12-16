@@ -99,6 +99,7 @@ pub(super) fn each_row(
         detail: format!("{done} of {} worktrees handled", total - empty),
         skipped: run.dry_run.then_some(Skip::DryRun),
         paths: Vec::new(),
+        entry: None,
     });
 }
 
@@ -288,8 +289,8 @@ fn delete_on_click(env: &Env, f: &Facts, verdict: Verdict, reasons: Vec<Reason>)
 
 /// The main checkout of the repo `wt` belongs to; `None` unless `wt` is the
 /// top of one of that repo's worktrees.
-fn main_checkout(env: &Env, wt: &Path) -> Option<PathBuf> {
-    let git = Git { tools: &env.tools };
+pub(super) fn main_checkout(tools: &crate::tools::Tools, wt: &Path) -> Option<PathBuf> {
+    let git = Git { tools };
     let common = git.out(
         wt,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -318,10 +319,11 @@ pub fn act(env: &Env, path: &Path, action: Action) -> Report {
         detail: path.to_string_lossy().into_owned(),
         skipped: None,
         paths: Vec::new(),
+        entry: None,
     };
     let mut rows = Vec::new();
     let mut log = Vec::new();
-    match main_checkout(env, &path) {
+    match main_checkout(&env.tools, &path) {
         None => step.skipped = Some(Skip::NotAWorktree),
         Some(main) => {
             let f = recheck(env, &main, &path);

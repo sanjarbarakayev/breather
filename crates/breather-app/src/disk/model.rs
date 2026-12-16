@@ -1,15 +1,16 @@
 //! Disk view model: the current worktrees, caches and measured history from breatherd's reports.
 
 use breather_proto::storage::{
-    Category, CategoryKind, Outcome, Reason, Report, ReportSummary, RunKind, Skip, StepKind,
-    Verdict, WorktreeRow,
+    Category, CategoryEntry, CategoryKind, Outcome, Reason, Report, ReportSummary, RunKind,
+    RunOrigin, Skip, StepKind, Verdict, WorktreeRow,
 };
 use breather_proto::{StorageNow, StorageVerb};
 
 use super::inflight::state_text;
+use super::outcome::{self, LastClean, RESULT_MS};
 use crate::format::{size, when};
 use crate::module::Tone;
-use crate::strings::{self, fill};
+use crate::strings::{self, disk_actions as t, fill};
 
 /// Decide rows listed before the "+N more" row.
 pub const TOP_DECIDE: usize = 4;
@@ -38,7 +39,7 @@ pub fn key(id: &RowId) -> String {
         RowId::Overview => "overview".to_string(),
         RowId::Item(path) => format!("wt:{path}"),
         RowId::More => "more".to_string(),
-        RowId::Cache(kind) => format!("cache:{}", cache_slug(*kind)),
+        RowId::Cache(kind) => format!("cat:{}", cache_slug(*kind)),
         RowId::Log(i) => format!("log:{i}"),
     }
 }
@@ -46,7 +47,7 @@ pub fn key(id: &RowId) -> String {
 pub fn parse_key(key: &str) -> RowId {
     match key.split_once(':') {
         Some(("wt", path)) => RowId::Item(path.to_string()),
-        Some(("cache", slug)) => CACHE_ORDER
+        Some(("cat", slug)) => CACHE_ORDER
             .iter()
             .find(|k| cache_slug(**k) == slug)
             .map_or(RowId::Overview, |k| RowId::Cache(*k)),
@@ -91,16 +92,16 @@ pub fn cache_slot(kind: CategoryKind) -> usize {
 
 pub fn cache_name(kind: CategoryKind) -> &'static str {
     match kind {
-        CategoryKind::Worktrees => strings::CAT_WORKTREES,
-        CategoryKind::PnpmStore => strings::CAT_PNPM,
-        CategoryKind::NpmCache => strings::CAT_NPM,
-        CategoryKind::Docker => strings::CAT_DOCKER,
-        CategoryKind::DerivedData => strings::CAT_DERIVED,
-        CategoryKind::LibraryCaches => strings::CAT_LIBRARY,
-        CategoryKind::BuildOutput => strings::CAT_BUILD,
-        CategoryKind::UvCache => strings::CAT_UV,
-        CategoryKind::PlaywrightBrowsers => strings::CAT_PLAYWRIGHT,
-        CategoryKind::StremioCache => strings::CAT_STREMIO,
+        CategoryKind::Worktrees => strings::CAT_WORKTREES(),
+        CategoryKind::PnpmStore => strings::CAT_PNPM(),
+        CategoryKind::NpmCache => strings::CAT_NPM(),
+        CategoryKind::Docker => strings::CAT_DOCKER(),
+        CategoryKind::DerivedData => strings::CAT_DERIVED(),
+        CategoryKind::LibraryCaches => strings::CAT_LIBRARY(),
+        CategoryKind::BuildOutput => strings::CAT_BUILD(),
+        CategoryKind::UvCache => strings::CAT_UV(),
+        CategoryKind::PlaywrightBrowsers => strings::CAT_PLAYWRIGHT(),
+        CategoryKind::StremioCache => strings::CAT_STREMIO(),
     }
 }
 
@@ -121,8 +122,8 @@ fn step_cache(kind: StepKind) -> Option<CategoryKind> {
 
 fn step_name(kind: StepKind) -> &'static str {
     match kind {
-        StepKind::PnpmStorePrune => strings::STEP_PNPM,
-        StepKind::BuildCaches => strings::STEP_BUILD,
+        StepKind::PnpmStorePrune => strings::STEP_PNPM(),
+        StepKind::BuildCaches => strings::STEP_BUILD(),
         other => step_cache(other).map_or("", cache_name),
     }
 }
@@ -143,7 +144,20 @@ pub struct Cache {
     pub kind: CategoryKind,
     pub size: Option<u64>,
     pub skipped: Option<Skip>,
-    pub last_cleaned_ms: Option<i64>,
+    /// This category's step in the newest automatic cleanup that had one.
+    pub last: Option<LastClean>,
+    /// Largest first; only removable categories have them.
+    pub entries: Vec<CategoryEntry>,
+    pub entries_more: u32,
+}
+
+/// A finished run as the hero tells it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunResult {
+    pub text: String,
+    pub freed: bool,
+    /// Its first line in `DiskModel::history`, when it has one.
+    pub line: Option<usize>,
 }
 
 /// One line of measured history. `freed` is statvfs-measured; `None` was not measured.
@@ -171,6 +185,8 @@ pub struct DiskModel {
     reviewed: Option<bool>,
     /// The storage run breatherd has queued or running.
     now: Option<StorageNow>,
+    /// Run summaries, newest first.
+    log: Vec<ReportSummary>,
 }
 
 /// Is `r` still waiting on the user at `now_ms`?
@@ -222,15 +238,21 @@ fn caches(base: Option<&Report>, log: &[ReportSummary]) -> Vec<Cache> {
         merge_category(&mut out, c);
     }
     for cache in &mut out {
-        cache.last_cleaned_ms = log
+        // A skipped step counts too: the line then says why the cleanup left it alone.
+        cache.last = log
             .iter()
-            .filter(|r| matches!(r.kind, RunKind::Clean))
-            .find(|r| {
-                r.steps
+            .filter(|r| r.kind == RunKind::Clean)
+            .find_map(|r| {
+                let step = r
+                    .steps
                     .iter()
-                    .any(|s| s.skipped.is_none() && step_cache(s.kind) == Some(cache.kind))
-            })
-            .map(|r| r.finished_ms);
+                    .find(|s| step_cache(s.kind) == Some(cache.kind))?;
+                Some(LastClean {
+                    at_ms: r.finished_ms,
+                    freed: step.freed_measured,
+                    skipped: step.skipped.clone(),
+                })
+            });
     }
     out.sort_by_key(|c| std::cmp::Reverse(c.size.unwrap_or(0)));
     out
@@ -244,12 +266,16 @@ fn merge_category(out: &mut Vec<Cache>, c: &Category) {
                 (Some(a), Some(b)) => Some(a + b),
                 (a, b) => a.or(b),
             };
+            o.entries.extend(c.entries.iter().cloned());
+            o.entries_more += c.entries_more;
         }
         None => out.push(Cache {
             kind: c.kind,
             size: c.size_estimate,
             skipped: c.skipped.clone(),
-            last_cleaned_ms: None,
+            last: None,
+            entries: c.entries.clone(),
+            entries_more: c.entries_more,
         }),
     }
 }
@@ -268,11 +294,17 @@ fn sum_freed(steps: &[&breather_proto::storage::StepResult]) -> Option<i64> {
         .try_fold(0i64, |acc, f| f.map(|f| acc + f))
 }
 
+/// Removals of this many paths or more read as one line in the history list.
+const GROUP_REMOVED: usize = 4;
+
 /// Lines of one run: caches, removed and lightened worktrees, each with its measured figure.
-fn report_lines(r: &ReportSummary) -> Vec<HistoryLine> {
+/// `full` lists every removed path; the history list groups a long removal.
+pub fn report_lines(r: &ReportSummary, full: bool) -> Vec<HistoryLine> {
     let detail = match r.kind {
-        RunKind::Act => strings::MANUAL,
-        _ => strings::AUTO,
+        RunKind::Act => strings::MANUAL(),
+        RunKind::Remove => t::REMOVE_MANUAL(),
+        _ if r.origin == RunOrigin::Manual => strings::MANUAL(),
+        _ => strings::AUTO(),
     };
     let line = |what: String, freed: Option<Option<i64>>| HistoryLine {
         at_ms: r.finished_ms,
@@ -286,6 +318,33 @@ fn report_lines(r: &ReportSummary) -> Vec<HistoryLine> {
             .filter(move |s| s.kind == k && s.skipped.is_none())
     };
     let mut out = Vec::new();
+    if r.kind == RunKind::Remove {
+        let (done, left) = outcome::removal_steps(r);
+        if !full && done.len() >= GROUP_REMOVED {
+            let freed = outcome::steps_freed(done.iter().copied());
+            out.push(line(
+                fill(t::HIST_REMOVED_MANY(), "n", done.len()),
+                Some(freed),
+            ));
+        } else {
+            for s in done {
+                let name = s.entry.as_ref().map_or("", |e| e.label.as_str());
+                out.push(line(
+                    fill(t::ENTRY_REMOVED(), "name", name),
+                    Some(s.freed_measured),
+                ));
+            }
+        }
+        for s in left {
+            let name = s.entry.as_ref().map_or("", |e| e.label.as_str());
+            let why = s.skipped.as_ref().map(t::entry_skip).unwrap_or_default();
+            out.push(line(
+                fill(&fill(t::ENTRY_SKIPPED(), "name", name), "why", why),
+                None,
+            ));
+        }
+        return out;
+    }
 
     let cache_steps: Vec<_> = r
         .steps
@@ -307,13 +366,13 @@ fn report_lines(r: &ReportSummary) -> Vec<HistoryLine> {
                 .map(|s| s.freed_measured);
             match &w.outcome {
                 Some(Outcome::Removed { .. }) => {
-                    out.push(line(fill(strings::ONE_REMOVED, "name", &name), freed));
+                    out.push(line(fill(strings::ONE_REMOVED(), "name", &name), freed));
                 }
                 Some(Outcome::Lightened { .. }) => {
-                    out.push(line(fill(strings::ONE_LIGHTENED, "name", &name), freed));
+                    out.push(line(fill(strings::ONE_LIGHTENED(), "name", &name), freed));
                 }
                 Some(Outcome::Snoozed { .. }) | None => {}
-                Some(_) => out.push(line(fill(strings::ONE_FAILED, "name", &name), None)),
+                Some(_) => out.push(line(fill(strings::ONE_FAILED(), "name", &name), None)),
             }
         }
         return out;
@@ -321,14 +380,14 @@ fn report_lines(r: &ReportSummary) -> Vec<HistoryLine> {
     if removed > 0 {
         let steps: Vec<_> = ran(StepKind::Worktrees).collect();
         out.push(line(
-            fill(strings::WT_REMOVED, "n", removed),
+            fill(strings::WT_REMOVED(), "n", removed),
             Some(sum_freed(&steps)),
         ));
     }
     if lightened > 0 {
         let steps: Vec<_> = ran(StepKind::Lighten).collect();
         out.push(line(
-            fill(strings::WT_LIGHTENED, "n", lightened),
+            fill(strings::WT_LIGHTENED(), "n", lightened),
             Some(sum_freed(&steps)),
         ));
     }
@@ -338,8 +397,11 @@ fn report_lines(r: &ReportSummary) -> Vec<HistoryLine> {
 fn history(log: &[ReportSummary], now_ms: i64) -> Vec<HistoryLine> {
     let since = now_ms - HISTORY_DAYS * DAY_MS;
     log.iter()
-        .filter(|r| r.finished_ms >= since && matches!(r.kind, RunKind::Clean | RunKind::Act))
-        .flat_map(report_lines)
+        .filter(|r| {
+            r.finished_ms >= since
+                && matches!(r.kind, RunKind::Clean | RunKind::Act | RunKind::Remove)
+        })
+        .flat_map(|r| report_lines(r, false))
         .collect()
 }
 
@@ -368,6 +430,7 @@ impl DiskModel {
             auto: None,
             reviewed: None,
             now: None,
+            log: log.to_vec(),
         }
     }
 
@@ -395,6 +458,41 @@ impl DiskModel {
             .filter(|n| matches!(&n.verb, StorageVerb::Act { path: p, .. } if p == path))
     }
 
+    /// The Remove run of `kind` entries, queued or running.
+    pub fn running_remove(&self, kind: CategoryKind) -> Option<&StorageNow> {
+        self.now
+            .as_ref()
+            .filter(|n| matches!(&n.verb, StorageVerb::Remove { kind: k, .. } if *k == kind))
+    }
+
+    /// The newest run's result while no run is on and it finished under `RESULT_MS` ago:
+    /// its text, whether it freed space, and its first line in `history()`.
+    pub fn result(&self, now_ms: i64) -> Option<RunResult> {
+        if self.now.is_some() {
+            return None;
+        }
+        let r = self.log.first()?;
+        if now_ms - r.finished_ms >= RESULT_MS {
+            return None;
+        }
+        let auto = r.origin == RunOrigin::Auto;
+        Some(RunResult {
+            text: outcome::result_text(r, auto)?,
+            freed: outcome::freed_any(r),
+            line: self.history.iter().position(|h| h.at_ms == r.finished_ms),
+        })
+    }
+
+    /// The run behind a history line, for its own page.
+    pub fn run_of(&self, line: usize) -> Option<&ReportSummary> {
+        let at = self.history.get(line)?.at_ms;
+        self.log.iter().find(|r| r.finished_ms == at)
+    }
+
+    pub fn cache(&self, kind: CategoryKind) -> Option<&Cache> {
+        self.caches.iter().find(|c| c.kind == kind)
+    }
+
     /// Only a known yes: until then the clean button runs a dry run.
     pub fn reviewed(&self) -> bool {
         self.reviewed == Some(true)
@@ -402,9 +500,9 @@ impl DiskModel {
 
     pub fn clean_label(&self) -> &'static str {
         if self.reviewed() {
-            strings::CLEAN_NOW
+            strings::CLEAN_NOW()
         } else {
-            strings::REVIEW_RUN
+            strings::REVIEW_RUN()
         }
     }
 
@@ -438,9 +536,9 @@ impl DiskModel {
     pub fn schedule(&self) -> Option<&'static str> {
         self.auto.map(|on| {
             if on {
-                strings::NEXT_CLEAN
+                strings::NEXT_CLEAN()
             } else {
-                strings::AUTO_OFF
+                strings::AUTO_OFF()
             }
         })
     }
@@ -504,10 +602,10 @@ impl DiskModel {
         let mut rows = vec![Row {
             id: RowId::Overview,
             section: None,
-            title: strings::OVERVIEW.to_string(),
+            title: strings::OVERVIEW().to_string(),
             subtitle: self
                 .free
-                .map(|f| format!("{} {}", size(f), strings::FREE))
+                .map(|f| format!("{} {}", size(f), strings::FREE()))
                 .unwrap_or_default(),
             trailing: String::new(),
             tone: Tone::Normal,
@@ -522,8 +620,8 @@ impl DiskModel {
             // The same key as "+N more": picking it again folds the list.
             rows.push(Row {
                 id: RowId::More,
-                section: Some(strings::SEC_DECIDE),
-                title: strings::SHOW_LESS.to_string(),
+                section: Some(strings::SEC_DECIDE()),
+                title: strings::SHOW_LESS().to_string(),
                 subtitle: String::new(),
                 trailing: String::new(),
                 tone: Tone::Muted,
@@ -533,9 +631,9 @@ impl DiskModel {
             let total: u64 = hidden.iter().map(|r| r.size_estimate).sum();
             rows.push(Row {
                 id: RowId::More,
-                section: Some(strings::SEC_DECIDE),
-                title: fill(strings::MORE_ITEMS, "n", hidden.len()),
-                subtitle: fill(strings::MORE_TOTAL, "size", size(total)),
+                section: Some(strings::SEC_DECIDE()),
+                title: fill(strings::MORE_ITEMS(), "n", hidden.len()),
+                subtitle: fill(strings::MORE_TOTAL(), "size", size(total)),
                 trailing: String::new(),
                 tone: Tone::Muted,
             });
@@ -547,7 +645,7 @@ impl DiskModel {
         {
             rows.push(Row {
                 id: RowId::Cache(c.kind),
-                section: Some(strings::SEC_CACHES),
+                section: Some(strings::SEC_CACHES()),
                 title: cache_name(c.kind).to_string(),
                 subtitle: self.cache_sub(c),
                 trailing: c.size.map(size).unwrap_or_default(),
@@ -557,7 +655,7 @@ impl DiskModel {
         for (i, h) in self.history.iter().take(HISTORY_ROWS).enumerate() {
             rows.push(Row {
                 id: RowId::Log(i),
-                section: Some(strings::SEC_HISTORY),
+                section: Some(strings::SEC_HISTORY()),
                 title: h.what.clone(),
                 subtitle: when(h.at_ms, self.now_ms),
                 trailing: freed_text(h.freed),
@@ -572,11 +670,11 @@ impl DiskModel {
         if let Some(now) = self.running_for(&r.path) {
             sub = state_text(now);
         } else if let Some(days) = self.days_untouched(r) {
-            sub = format!("{sub}, {} {}", strings::days(days), strings::UNTOUCHED);
+            sub = format!("{sub}, {} {}", strings::days(days), strings::UNTOUCHED());
         }
         Row {
             id: RowId::Item(r.path.clone()),
-            section: Some(strings::SEC_DECIDE),
+            section: Some(strings::SEC_DECIDE()),
             title: name_of(&r.path),
             subtitle: sub,
             trailing: size(r.size_estimate),
@@ -585,15 +683,15 @@ impl DiskModel {
     }
 
     pub fn cache_sub(&self, c: &Cache) -> String {
-        if let Some(ms) = c.last_cleaned_ms {
-            return fill(strings::LAST_CLEANED, "when", when(ms, self.now_ms));
+        if let Some(text) = outcome::last_text(c.kind, c.last.as_ref(), self.now_ms) {
+            return text;
         }
         if let Some(s) = &c.skipped {
             return strings::skip(s);
         }
         match c.kind {
-            CategoryKind::Docker => strings::DOCKER_SUB.to_string(),
-            CategoryKind::BuildOutput => strings::BUILD_SUB.to_string(),
+            CategoryKind::Docker => strings::DOCKER_SUB().to_string(),
+            CategoryKind::BuildOutput => strings::BUILD_SUB().to_string(),
             _ => String::new(),
         }
     }
@@ -603,7 +701,7 @@ impl DiskModel {
 pub fn freed_text(freed: Option<Option<i64>>) -> String {
     match freed {
         Some(Some(bytes)) => crate::format::signed_size(bytes),
-        Some(None) => strings::UNMEASURED.to_string(),
+        Some(None) => strings::UNMEASURED().to_string(),
         None => String::new(),
     }
 }

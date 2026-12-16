@@ -7,7 +7,7 @@ use breather::client::{self, ClientError};
 use breather::render;
 use breather::run::{self, RunArgs};
 use breather::storage::{self, Cmd as StorageCmd};
-use breather_proto::storage::Action;
+use breather_proto::storage::{Action, CategoryKind};
 use breather_proto::{JobRef, QueueView, Request, Response, RunContext};
 use breather_storage::clean::Env;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -27,7 +27,7 @@ enum Cmd {
     Jobs,
     /// Per-kind, per-project cost of past runs
     Costs,
-    /// Minutes per zone and the reasons, per local day
+    /// Minutes per zone and the reasons, per local day. One second of Critical makes the whole minute red
     Zones {
         #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..=90))]
         days: u32,
@@ -60,36 +60,12 @@ enum Cmd {
         #[arg(value_enum)]
         state: Option<Switch>,
     },
-    /// Claude Code hook entry point, one argument per hook event (pre-tool-use, stop, ...)
+    /// Claude Code hook entry point: pre-tool-use, post-tool-use, post-tool-use-failure or session-start
     Hook { event: String },
     /// Disk upkeep: with no verb, the last report breatherd holds
     Storage {
         #[command(subcommand)]
         verb: Option<StorageVerb>,
-    },
-    /// The Inbox of Claude sessions and PRs: with no verb, what waits on you
-    Inbox {
-        #[command(subcommand)]
-        verb: Option<InboxVerb>,
-    },
-}
-
-#[derive(Subcommand)]
-enum InboxVerb {
-    /// Show the hook shape recorder, or switch it on or off (field names only, off by default)
-    Record {
-        #[arg(value_enum)]
-        state: Option<Switch>,
-    },
-    /// Leave a GitHub repo's PRs out of the Inbox; nothing changes on GitHub
-    Hide {
-        /// owner/name
-        repo: String,
-    },
-    /// Show a hidden repo's PRs in the Inbox again
-    Unhide {
-        /// owner/name
-        repo: String,
     },
 }
 
@@ -116,6 +92,16 @@ enum StorageVerb {
         #[arg(long, value_name = "MS")]
         until_ms: Option<i64>,
     },
+    /// Remove entries of one category (at most 100 canonical paths), each re-checked first
+    Remove {
+        #[arg(long, value_enum)]
+        kind: RemoveKind,
+        /// Skip folders touched in the last 14 days, as the app's bulk action does
+        #[arg(long)]
+        bulk: bool,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
     /// Turn breatherd's automatic runs (low disk, daily 13:00) on or off; off by default
     Auto {
         #[arg(value_enum)]
@@ -136,6 +122,14 @@ enum ActArg {
 }
 
 const KEEP_DAYS_MS: i64 = 30 * 86_400_000;
+
+/// breatherd passes these by their kebab-case names (`breatherd::storage::verb_args`).
+#[derive(Clone, Copy, ValueEnum)]
+enum RemoveKind {
+    BuildOutput,
+    LibraryCaches,
+    DerivedData,
+}
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Switch {
@@ -175,14 +169,6 @@ fn unexpected(resp: Response) -> ClientError {
     }
 }
 
-fn hide_repo(sock: &std::path::Path, repo: String, hidden: bool) -> Result<String, ClientError> {
-    let text = render::inbox_hide(&repo, hidden);
-    match client::request(sock, &Request::InboxHideRepo { repo, hidden })? {
-        Response::Done(_) => Ok(text),
-        other => Err(unexpected(other)),
-    }
-}
-
 fn queue(sock: &std::path::Path) -> Result<QueueView, ClientError> {
     match client::request(sock, &Request::Queue)? {
         Response::Queue(view) => Ok(view),
@@ -206,13 +192,11 @@ fn query(cmd: Cmd) -> Result<String, ClientError> {
                 sample: Some(s),
                 jobs,
                 queue,
-                ..
             } => Ok(render::status(&s, &jobs, &queue, now)),
             Response::Status {
                 sample: None,
                 jobs,
                 queue,
-                ..
             } => Ok(render::no_sample(&jobs, &queue, now)),
             other => Err(unexpected(other)),
         },
@@ -242,25 +226,6 @@ fn query(cmd: Cmd) -> Result<String, ClientError> {
                 other => Err(unexpected(other)),
             }
         }
-        Cmd::Inbox { verb: None } => match client::request(&sock, &Request::Inbox)? {
-            Response::Inbox(list) => Ok(render::inbox(&list, now)),
-            other => Err(unexpected(other)),
-        },
-        Cmd::Inbox {
-            verb: Some(InboxVerb::Record { state }),
-        } => {
-            let enabled = state.map(|s| matches!(s, Switch::On));
-            match client::request(&sock, &Request::InboxRecord { enabled })? {
-                Response::InboxRecord { enabled } => Ok(render::inbox_record(enabled)),
-                other => Err(unexpected(other)),
-            }
-        }
-        Cmd::Inbox {
-            verb: Some(InboxVerb::Hide { repo }),
-        } => hide_repo(&sock, repo, true),
-        Cmd::Inbox {
-            verb: Some(InboxVerb::Unhide { repo }),
-        } => hide_repo(&sock, repo, false),
         Cmd::Run { .. } | Cmd::Hook { .. } | Cmd::Storage { .. } => {
             unreachable!("handled in main")
         }
@@ -337,6 +302,15 @@ fn storage_main(verb: Option<StorageVerb>) -> ExitCode {
             };
             StorageCmd::Act { path, action }
         }
+        Some(StorageVerb::Remove { kind, bulk, paths }) => StorageCmd::Remove {
+            kind: match kind {
+                RemoveKind::BuildOutput => CategoryKind::BuildOutput,
+                RemoveKind::LibraryCaches => CategoryKind::LibraryCaches,
+                RemoveKind::DerivedData => CategoryKind::DerivedData,
+            },
+            bulk: bulk || paths.len() > 1,
+            paths,
+        },
         Some(StorageVerb::Auto { state }) => StorageCmd::Auto {
             enabled: matches!(state, Switch::On),
         },
@@ -366,6 +340,10 @@ fn storage_main(verb: Option<StorageVerb>) -> ExitCode {
     }
     let mut env = Env::for_home(&home);
     env.sessions.cache = storage::session_cache(&sock);
+    if matches!(cmd, StorageCmd::Remove { .. }) {
+        storage::stop::install();
+        env.stopped = Box::new(storage::stop::requested);
+    }
     let done = storage::execute(cmd, &env, &sock);
     if done.code == 0 {
         let _ = write!(io::stdout().lock(), "{}", done.out);

@@ -1,7 +1,10 @@
 //! The command palette: ranks items by a fuzzy match on label and alias, and shows them as an overlay.
 
 use gpui_kit::{
-    component::input::{Input, InputEvent, InputState},
+    component::{
+        Icon,
+        input::{Input, InputEvent, InputState},
+    },
     prelude::*,
     *,
 };
@@ -10,12 +13,18 @@ use crate::shell::Shell;
 use crate::strings;
 
 const CONTEXT: &str = "BreatherPalette";
-const WIDTH: Pixels = px(560.0);
-const TOP: Pixels = px(80.0);
+const WIDTH: Pixels = px(600.0);
+const TOP: Pixels = px(110.0);
 /// Rows shown before the list scrolls.
-const VISIBLE: usize = 10;
-const ROW_HEIGHT: f32 = 34.0;
-const BACKDROP_ALPHA: f32 = 0.6;
+const VISIBLE: usize = 7;
+const ROW_HEIGHT: f32 = 52.0;
+const BACKDROP_ALPHA: f32 = 0.55;
+
+/// Phosphor Icons (MIT, see assets/icons/LICENSE).
+const SEARCH_ICON: &[u8] = include_bytes!("../assets/icons/magnifying-glass-duotone.svg");
+pub const GO_ICON: &[u8] = include_bytes!("../assets/icons/arrow-right-duotone.svg");
+pub const COMMAND_ICON: &[u8] = include_bytes!("../assets/icons/lightning-duotone.svg");
+pub const THEME_ICON: &[u8] = include_bytes!("../assets/icons/palette-duotone.svg");
 
 actions!(breather_palette, [NextItem, PrevItem]);
 
@@ -118,6 +127,12 @@ pub enum Target {
 pub struct Entry {
     pub item: PaletteItem,
     pub target: Target,
+    /// How the row looks: the group it sits under, a quiet second line, its icon and the
+    /// key that does the same thing, if any.
+    pub group: &'static str,
+    pub detail: String,
+    pub icon: &'static [u8],
+    pub shortcut: Option<&'static str>,
 }
 
 pub struct Palette {
@@ -140,7 +155,7 @@ impl Palette {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(strings::PALETTE_HINT));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(strings::PALETTE_HINT()));
         input.update(cx, |input, cx| input.focus(window, cx));
         let events =
             cx.subscribe_in(
@@ -206,33 +221,111 @@ impl Palette {
 impl Render for Palette {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = crate::theme::colors(cx);
-        let (panel, border, active, muted) = (c.pane, c.line, c.sel, c.text_muted);
-        let rows = self
-            .ranked
-            .iter()
-            .enumerate()
-            .map(|(at, &i)| {
-                let label = self.entries[i].item.label.clone();
-                div()
-                    .id(SharedString::from(format!("palette-item-{at}")))
-                    .test_support()
-                    .h(px(ROW_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .px_3()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .when(at == self.selected, |d| d.bg(active))
-                    .on_click(cx.listener(move |this, _, window, cx| this.run(at, window, cx)))
-                    .child(crate::theme::text(label, c.text))
-            })
-            .collect::<Vec<_>>();
+        let kbd = |text: SharedString| {
+            div()
+                .min_w(px(20.0))
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(6.0))
+                .bg(c.sel)
+                .text_size(px(11.5))
+                .flex()
+                .justify_center()
+                .child(crate::theme::text(text, c.text_muted))
+        };
+        let mut last_group = "";
+        let rows =
+            self.ranked
+                .iter()
+                .enumerate()
+                .map(|(at, &i)| {
+                    let entry = &self.entries[i];
+                    let on = at == self.selected;
+                    // A group's title goes on its first row, so each list child stays one item.
+                    let header = (entry.group != last_group).then(|| {
+                        div()
+                            .px(px(10.0))
+                            .pt(px(10.0))
+                            .pb(px(6.0))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(crate::theme::text(entry.group, c.text_muted))
+                    });
+                    last_group = entry.group;
+                    let (box_bg, box_fg) = if on {
+                        (c.accent, c.on_accent)
+                    } else {
+                        (c.sel, c.text)
+                    };
+                    div().flex().flex_col().children(header).child(
+                        div()
+                            .id(SharedString::from(format!("palette-item-{at}")))
+                            .test_support()
+                            .h(px(ROW_HEIGHT))
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .px(px(10.0))
+                            .rounded(px(11.0))
+                            .cursor_pointer()
+                            .when(on, |d| d.bg(c.sel))
+                            .on_click(
+                                cx.listener(move |this, _, window, cx| this.run(at, window, cx)),
+                            )
+                            .child(
+                                div()
+                                    .size(px(32.0))
+                                    .flex_none()
+                                    .rounded(px(9.0))
+                                    .bg(box_bg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::default()
+                                            .data(entry.icon)
+                                            .size(px(18.0))
+                                            .text_color(box_fg),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(div().text_size(px(14.5)).truncate().child(
+                                        crate::theme::text(entry.item.label.clone(), c.text),
+                                    ))
+                                    .when(!entry.detail.is_empty(), |d| {
+                                        d.child(div().text_size(px(12.5)).truncate().child(
+                                            crate::theme::text(entry.detail.clone(), c.text_muted),
+                                        ))
+                                    }),
+                            )
+                            .children(entry.shortcut.map(|k| kbd(k.into()))),
+                    )
+                })
+                .collect::<Vec<_>>();
         let empty = rows.is_empty().then(|| {
             div()
-                .px_3()
-                .py_2()
-                .child(crate::theme::text(strings::PALETTE_EMPTY, muted))
+                .p(px(28.0))
+                .flex()
+                .justify_center()
+                .child(crate::theme::text(strings::PALETTE_EMPTY(), c.text_muted))
         });
+        let hint = |keys: Vec<&'static str>, what: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .children(keys.into_iter().map(|k| kbd(k.into())))
+                .child(
+                    div()
+                        .pl(px(2.0))
+                        .child(crate::theme::text(what, c.text_muted)),
+                )
+        };
         let shell = self.shell.clone();
         div()
             .relative()
@@ -261,40 +354,63 @@ impl Render for Palette {
                     .w(WIDTH)
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .p_2()
-                    .bg(panel)
+                    .bg(c.card)
                     .border_1()
-                    .border_color(border)
-                    .rounded_lg()
+                    .border_color(c.glass_line)
+                    .rounded(px(18.0))
+                    .overflow_hidden()
                     .shadow_lg()
                     .on_action(cx.listener(|this, _: &NextItem, _, cx| this.step(1, cx)))
                     .on_action(cx.listener(|this, _: &PrevItem, _, cx| this.step(-1, cx)))
                     .child(
                         div()
-                            .px_1()
-                            .mb_1()
-                            .rounded_md()
-                            .bg(c.bg)
-                            .border_1()
-                            .border_color(border)
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .px(px(18.0))
+                            .py(px(10.0))
+                            .border_b_1()
+                            .border_color(c.line)
                             .child(
-                                Input::new(&self.input)
-                                    .id("palette-input")
-                                    .appearance(false)
-                                    .text_color(c.text),
-                            ),
+                                Icon::default()
+                                    .data(SEARCH_ICON)
+                                    .size(px(20.0))
+                                    .text_color(c.text_muted),
+                            )
+                            .child(
+                                div().flex_1().child(
+                                    Input::new(&self.input)
+                                        .id("palette-input")
+                                        .appearance(false)
+                                        .text_color(c.text),
+                                ),
+                            )
+                            .child(kbd("esc".into())),
                     )
                     .child(
                         div()
                             .id("palette-list")
                             .flex()
                             .flex_col()
-                            .max_h(px(ROW_HEIGHT * VISIBLE as f32))
+                            .p(px(8.0))
+                            .max_h(px(ROW_HEIGHT * VISIBLE as f32 + 60.0))
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
                             .children(rows)
                             .children(empty),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(18.0))
+                            .px(px(18.0))
+                            .py(px(10.0))
+                            .border_t_1()
+                            .border_color(c.line)
+                            .text_size(px(12.0))
+                            .child(hint(vec!["\u{2191}", "\u{2193}"], strings::PALETTE_MOVE()))
+                            .child(hint(vec!["\u{21b5}"], strings::PALETTE_RUN()))
+                            .child(hint(vec!["esc"], strings::PALETTE_CLOSE())),
                     ),
             )
     }

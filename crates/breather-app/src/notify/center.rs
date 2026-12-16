@@ -83,7 +83,7 @@ fn identifier(n: u64, folder: &str, row_key: &str) -> String {
 }
 
 /// Folders a notification can open.
-const FOLDERS: [&str; 3] = ["mac", "inbox", "disk"];
+const FOLDERS: [&str; 2] = ["mac", "disk"];
 
 /// An identifier without a known folder predates folders (`<n>:<row key>`): only Mac notified then.
 fn target_of(identifier: &str) -> Option<(&str, &str)> {
@@ -198,8 +198,8 @@ mod tests {
             Some(("mac", "q:7"))
         );
         assert_eq!(
-            target_of(&identifier(1, "inbox", "s:abc")),
-            Some(("inbox", "s:abc"))
+            target_of(&identifier(1, "disk", "wt:/a")),
+            Some(("disk", "wt:/a"))
         );
         assert_eq!(
             target_of(&identifier(1, "mac", "overview")),

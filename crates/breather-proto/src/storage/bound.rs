@@ -3,8 +3,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{Outcome, Reason, Report, RunKind, StepResult, WorktreeRow};
+use super::{
+    Category, CategoryEntry, Outcome, Reason, Report, RunKind, RunOrigin, StepResult, WorktreeRow,
+};
 
+/// Entries a stored category keeps, largest first; the rest are counted in `entries_more`.
+pub const ENTRIES_MAX: usize = 50;
 const NAMES: usize = 5;
 // Breather.app shows the newest session's title only.
 const TITLES: usize = 1;
@@ -28,6 +32,9 @@ pub struct ReportSummary {
     pub lightened: u32,
     /// The rows of an `Act` run (one worktree); empty for every other run.
     pub acted: Vec<WorktreeRow>,
+    /// Kept by breatherd beside the report, which `breather storage` writes without knowing it.
+    #[serde(default)]
+    pub origin: RunOrigin,
 }
 
 impl ReportSummary {
@@ -52,6 +59,7 @@ impl ReportSummary {
                 .map(|s| StepResult {
                     detail: cut(&s.detail, DETAIL),
                     paths: Vec::new(),
+                    entry: s.entry.as_ref().map(bounded_entry),
                     ..s.clone()
                 })
                 .collect(),
@@ -62,7 +70,12 @@ impl ReportSummary {
             } else {
                 Vec::new()
             },
+            origin: RunOrigin::default(),
         }
+    }
+
+    pub fn with_origin(self, origin: RunOrigin) -> ReportSummary {
+        ReportSummary { origin, ..self }
     }
 }
 
@@ -76,10 +89,12 @@ impl Report {
                 .map(|s| StepResult {
                     detail: cut(&s.detail, DETAIL),
                     paths: s.paths.iter().take(PATHS).cloned().collect(),
+                    entry: s.entry.as_ref().map(bounded_entry),
                     ..s.clone()
                 })
                 .collect(),
             worktrees: self.worktrees.iter().map(bounded_row).collect(),
+            categories: self.categories.iter().map(bounded_category).collect(),
             log: self
                 .log
                 .iter()
@@ -88,6 +103,28 @@ impl Report {
                 .collect(),
             ..self.clone()
         }
+    }
+}
+
+fn bounded_category(c: &Category) -> Category {
+    Category {
+        entries: c
+            .entries
+            .iter()
+            .take(ENTRIES_MAX)
+            .map(bounded_entry)
+            .collect(),
+        entries_more: c
+            .entries_more
+            .saturating_add(dropped(c.entries.len(), ENTRIES_MAX)),
+        ..c.clone()
+    }
+}
+
+fn bounded_entry(e: &CategoryEntry) -> CategoryEntry {
+    CategoryEntry {
+        label: cut(&e.label, TEXT),
+        ..e.clone()
     }
 }
 

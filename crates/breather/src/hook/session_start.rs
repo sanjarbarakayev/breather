@@ -12,7 +12,6 @@ pub(super) fn session_start(env: &Env) -> Option<Value> {
             sample,
             jobs,
             queue,
-            ..
         }) => text::session_start(sample.as_ref(), &jobs, &queue, now_ms()),
         Some(_) => return None,
     };

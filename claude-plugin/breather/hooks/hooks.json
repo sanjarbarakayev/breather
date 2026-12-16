@@ -9,6 +9,7 @@
     ],
     "PreToolUse": [
       {
+        "matcher": "Bash",
         "hooks": [
           { "type": "command", "command": "\"$HOME/.breather/bin/breather\" hook pre-tool-use", "timeout": 1260 }
         ]
@@ -16,6 +17,7 @@
     ],
     "PostToolUse": [
       {
+        "matcher": "Bash",
         "hooks": [
           { "type": "command", "command": "\"$HOME/.breather/bin/breather\" hook post-tool-use", "timeout": 5 }
         ]
@@ -23,43 +25,9 @@
     ],
     "PostToolUseFailure": [
       {
+        "matcher": "Bash",
         "hooks": [
           { "type": "command", "command": "\"$HOME/.breather/bin/breather\" hook post-tool-use-failure", "timeout": 5 }
-        ]
-      }
-    ],
-    "PermissionRequest": [
-      {
-        "hooks": [
-          { "type": "command", "command": "\"$HOME/.breather/bin/breather\" hook permission-request", "timeout": 2 }
-        ]
-      }
-    ],
-    "Notification": [
-      {
-        "hooks": [
-          { "type": "command", "command": "\"$HOME/.breather/bin/breather\" hook notification", "timeout": 2 }
-        ]
-      }
-    ],
-    "UserPromptSubmit": [
-      {
-        "hooks": [
-          { "type": "command", "command": "\"$HOME/.breather/bin/breather\" hook user-prompt-submit", "timeout": 2 }
-        ]
-      }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          { "type": "command", "command": "\"$HOME/.breather/bin/breather\" hook stop", "timeout": 2 }
-        ]
-      }
-    ],
-    "SessionEnd": [
-      {
-        "hooks": [
-          { "type": "command", "command": "\"$HOME/.breather/bin/breather\" hook session-end", "timeout": 2 }
         ]
       }
     ]

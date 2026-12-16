@@ -5,8 +5,15 @@
 use serde::{Deserialize, Serialize};
 
 mod bound;
+mod removal;
 
-pub use bound::ReportSummary;
+pub use bound::{ENTRIES_MAX, ReportSummary};
+
+/// The most paths one `Remove` run takes; a longer list is refused whole.
+pub const REMOVE_MAX: usize = 100;
+
+/// Days without a touch before a folder counts as stale: the cleanup and the bulk removal.
+pub const STALE_DAYS: i64 = 14;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
@@ -113,12 +120,23 @@ pub enum Action {
     Keep { until_ms: i64 },
 }
 
+/// Who started a run: breatherd's own schedule, or a request (Breather.app, `breather storage` by hand).
+/// Runs stored before this was recorded read as `Auto`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunOrigin {
+    #[default]
+    Auto,
+    Manual,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RunKind {
     Scan,
     Clean,
     DryRun,
     Act,
+    /// Category entries removed on request, one step per path.
+    Remove,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +157,8 @@ pub enum StepKind {
     /// On-click steps.
     Delete,
     Keep,
+    /// One path of a `Remove` run; its `StepResult::entry` names it.
+    Remove,
 }
 
 /// Why a step or item did not run.
@@ -168,6 +188,31 @@ pub enum Skip {
     },
     /// Playwright's `.links` (which projects use which browsers) could not be read.
     PlaywrightLinksUnreadable,
+    /// Not the exact shape its category allows: outside its root, not canonical, `ms-playwright`,
+    /// or a build folder whose parent is not a main checkout under the dev root.
+    NotAllowed,
+    /// The path no longer exists.
+    Gone,
+    /// A symlink or a file, not a real directory.
+    NotADirectory,
+    /// git does not report the folder ignored, or tracks files inside it.
+    Tracked,
+    /// git could not tell whether the folder is ignored.
+    GitUnreadable,
+    /// A running process has its working directory inside.
+    InUse,
+    /// Running processes could not be listed, so use is unknown.
+    ProcessesUnreadable,
+    /// Removing failed part-way; the error is in the step's `detail`.
+    RemoveFailed,
+    /// A git repo or worktree lives inside: its own `.git`, or a worktree its repo lists.
+    NestedRepo,
+    /// Its contents could not all be read, or were too many to search for a nested repo.
+    Unreadable,
+    /// A bulk removal met a folder touched within `STALE_DAYS`, or could not tell.
+    Recent,
+    /// The run was stopped before this path was done; part of it may be gone.
+    Stopped,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +230,9 @@ pub struct StepResult {
     /// Folders a cache step removed, or would remove on a dry run.
     #[serde(default)]
     pub paths: Vec<String>,
+    /// The entry a `Remove` step handled; its size is `du` before removal.
+    #[serde(default)]
+    pub entry: Option<CategoryEntry>,
 }
 
 /// What happened to one worktree in this run.
@@ -270,6 +318,29 @@ pub struct Category {
     /// `du` bytes, `None` when it could not be measured.
     pub size_estimate: Option<u64>,
     pub skipped: Option<Skip>,
+    /// Largest first; only BuildOutput, LibraryCaches and DerivedData have entries.
+    #[serde(default)]
+    pub entries: Vec<CategoryEntry>,
+    /// Entries left out of a bounded report.
+    #[serde(default)]
+    pub entries_more: u32,
+}
+
+/// One folder of a category, removable one by one through `StorageVerb::Remove`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryEntry {
+    /// Canonical path; what `Remove` takes.
+    pub path: String,
+    /// `repo/dir`, the app's name, or the Xcode project name.
+    pub label: String,
+    /// `du` bytes, `None` when it could not be measured.
+    pub size: Option<u64>,
+    pub touched_ms: Option<i64>,
+    /// Whether a `Remove` would be tried; re-checked at run time either way.
+    pub removable: bool,
+    /// Why it is not removable, when known at scan time.
+    #[serde(default)]
+    pub blocked: Option<Skip>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,6 +380,7 @@ mod tests {
                     tool: "pnpm".into(),
                 }),
                 paths: vec![],
+                entry: None,
             }],
             worktrees: vec![WorktreeRow {
                 path: "/w".into(),
@@ -334,6 +406,8 @@ mod tests {
                 label: None,
                 size_estimate: None,
                 skipped: Some(Skip::DockerNotRunning),
+                entries: vec![],
+                entries_more: 0,
             }],
             log: vec!["snoozes.json was corrupt".into()],
         };

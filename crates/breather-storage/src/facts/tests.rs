@@ -341,14 +341,64 @@ fn process_inside_is_detected_by_path_prefix() {
 
 #[test]
 fn lsof_output_is_parsed() {
-    let out = "p101\nfcwd\nn/Users/dev/acme/.claude/worktrees/a\np202\nfcwd\nn/\n";
+    let out = b"p101\nfcwd\nn/Users/dev/acme/.claude/worktrees/a\np202\nfcwd\nn/\n";
     assert_eq!(
         ProcessCwds::parse(out),
         vec![
-            PathBuf::from("/Users/dev/acme/.claude/worktrees/a"),
-            PathBuf::from("/")
+            b"/Users/dev/acme/.claude/worktrees/a".to_vec(),
+            b"/".to_vec()
         ]
     );
+}
+
+fn listing(lsof: &[u8]) -> ProcessCwds {
+    ProcessCwds::from_lsof(lsof)
+}
+
+#[test]
+fn folders_are_matched_in_lsof_escaped_form() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    // As lsof prints them without a locale: UTF-8 as \xNN, controls as \t and ^B.
+    let out = b"p1\nn/dev/r\\xc3\\xa9 p\\xc3\\xa9/.next/x\nn/w/a^B\\xc3\\xb6/src\nn/t/a\\tb\n";
+    let l = listing(out);
+    let path = |b: &[u8]| Path::new(OsStr::from_bytes(b)).to_path_buf();
+    assert_eq!(l.any_inside(&[Path::new("/dev/ré pé")]), Some(true));
+    assert_eq!(l.any_inside(&[&path(b"/w/a\x02\xc3\xb6")]), Some(true));
+    assert_eq!(l.any_inside(&[&path(b"/t/a\tb")]), Some(true));
+    // A component boundary: `/dev/ré` is not inside `/dev/r`.
+    assert_eq!(l.any_inside(&[Path::new("/dev/r")]), Some(false));
+    assert_eq!(l.any_inside(&[&path(b"/w/a\x02")]), Some(false));
+    assert_eq!(l.any_inside(&[Path::new("/")]), Some(true));
+}
+
+#[test]
+fn a_stray_backslash_name_blocks_nothing_else() {
+    let l = listing(b"p1\nn/tmp/a\\q\nn/x/^Z\n");
+    assert_eq!(l.any_inside(&[Path::new("/tmp/a\\q")]), Some(true));
+    assert_eq!(l.any_inside(&[Path::new("/caches/app")]), Some(false));
+    assert_eq!(ProcessCwds::unknown().any_inside(&[Path::new("/x")]), None);
+}
+
+#[test]
+fn real_lsof_names_a_non_ascii_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("ré pé\ttab a\u{2}é");
+    std::fs::create_dir(&dir).unwrap();
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .current_dir(&dir)
+        .spawn()
+        .unwrap();
+    let tools = crate::tools::Tools::resolve();
+    let seen = ProcessCwds::scan(&tools).any_inside(&[&dir]);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(seen, Some(true));
 }
 
 #[test]
@@ -869,4 +919,22 @@ fn output_under_bin_or_obj_beside_a_project_stays_rebuildable() {
     write(&wt.join("MyApp/bin/Release/app.dll"), "x");
     write(&wt.join("MyApp/obj/sub/project.assets.json"), "{}");
     assert!(fx.facts(&wt).blocking_ignored.is_empty());
+}
+
+#[test]
+fn main_checkout_activity_leaves_out_its_nested_worktrees() {
+    let fx = fixture(".claude/\nnotes/\n");
+    let wt = fx.agent("busy");
+    write(&wt.join("new.txt"), "fresh work\n");
+    for f in ["README.md", ".gitignore"] {
+        touch_old(&fx.main.join(f));
+    }
+    let main = fx.facts(&fx.main);
+    assert_eq!(main.kind, Kind::Main);
+    assert!(main.newest_mtime_ms.unwrap() < JAN_2021_MS);
+    // The nested worktree's own row still sees its work.
+    assert!(fx.facts(&wt).newest_mtime_ms.unwrap() > JAN_2021_MS);
+    // Any other ignored folder of the main checkout still counts.
+    write(&fx.main.join("notes/todo.md"), "x\n");
+    assert!(fx.facts(&fx.main).newest_mtime_ms.unwrap() > JAN_2021_MS);
 }

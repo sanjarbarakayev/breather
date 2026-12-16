@@ -1,5 +1,8 @@
 //! Disk pages: the overview (free space, categories, measured history), one page per
-//! worktree that waits on a decision, and the list behind "+N more".
+//! worktree that waits on a decision, the list behind "+N ta yana", one page per cache
+//! category and one per history run.
+
+use std::rc::Rc;
 
 use breather_proto::storage::{CategoryKind, Verdict, WorktreeRow};
 use gpui_kit::{
@@ -17,11 +20,22 @@ use super::model::{
 use super::module::{Disk, DiskState};
 use crate::format::size;
 use crate::module::Tone;
-use crate::shell::SelectRow;
-use crate::strings::{self, fill};
-use crate::theme::{self, Colors};
+use crate::shell::{
+    SelectRow,
+    cards::{self, CardRow, Fold, Group},
+};
+use crate::strings::{self, disk_actions as t, fill};
+use crate::theme::{
+    self, Colors,
+    hero::{self, Hero},
+};
 use crate::toast;
 
+mod category;
+mod run;
+
+/// Mirrors breatherd's storage.rs: below 30 GiB free it cleans on its own (`strings::NEXT_CLEAN()`).
+const LOW_FREE: u64 = 30 * 1_073_741_824;
 const FACT_LABEL_W: Pixels = px(200.0);
 const NOTE_MAX_W: Pixels = px(560.0);
 
@@ -35,6 +49,10 @@ pub fn page(disk: &Disk, row: &str, cx: &mut App) -> AnyElement {
             None => overview(disk, &state, cx),
         },
         RowId::More => more(disk, model, cx),
+        RowId::Cache(kind) if kind != CategoryKind::Worktrees => {
+            category::page(disk, &state, kind, cx)
+        }
+        RowId::Log(i) => run::log_page(model, i, cx).unwrap_or_else(|| overview(disk, &state, cx)),
         _ => overview(disk, &state, cx),
     };
     div()
@@ -57,6 +75,36 @@ pub fn page(disk: &Disk, row: &str, cx: &mut App) -> AnyElement {
         .into_any_element()
 }
 
+/// Phosphor Icons (MIT, see assets/icons/LICENSE).
+const FOLDER_ICON: &[u8] = include_bytes!("../../assets/icons/folder-simple.svg");
+
+/// A small folder button that shows `path` in Finder.
+fn reveal_button(id: impl Into<ElementId>, disk: &Disk, path: &str, c: &Colors) -> AnyElement {
+    let (disk, path) = (disk.clone(), path.to_string());
+    let hover = c.sel;
+    div()
+        .id(id)
+        .test_support()
+        .size(px(26.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .hover(move |d| d.bg(hover))
+        .tooltip(|window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(t::REVEAL()).build(window, cx)
+        })
+        .on_click(move |_, _, cx| disk.reveal(&path, cx))
+        .child(
+            gpui_kit::component::Icon::default()
+                .data(FOLDER_ICON)
+                .size(px(15.0))
+                .text_color(c.text_muted),
+        )
+        .into_any_element()
+}
+
 fn banner(cx: &App) -> AnyElement {
     let theme = cx.theme();
     div()
@@ -66,7 +114,7 @@ fn banner(cx: &App) -> AnyElement {
         .bg(theme.danger)
         .text_sm()
         .child(theme::text(
-            strings::BREATHERD_DOWN,
+            strings::BREATHERD_DOWN(),
             theme.danger_foreground,
         ))
         .into_any_element()
@@ -85,66 +133,116 @@ fn overview(disk: &Disk, state: &DiskState, cx: &App) -> AnyElement {
     let free = model.free().map(size).unwrap_or_else(|| "–".to_string());
     let of = model
         .total()
-        .map(|t| fill(strings::FREE_OF, "total", size(t)))
-        .unwrap_or_else(|| strings::FREE.to_string());
-    let header = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap_x(px(12.0))
-        .gap_y_2()
-        .child(
-            div()
-                .text_size(px(40.0))
-                .font_weight(FontWeight::MEDIUM)
-                .child(theme::text(free, c.text)),
-        )
-        .child(div().text_size(px(15.0)).child(muted(of, &c)))
-        .child(div().flex_1())
-        .children(model.schedule().map(|t| muted(t, &c)))
-        .child(theme::quiet_button(
-            "disk-clean-now",
-            model.clean_label(),
-            c.series[0],
-            move |_, _, cx| clean.clean_now(cx),
-        ));
-    let confirm = state.confirm_clean().then(|| {
+        .map(|t| fill(strings::FREE_OF(), "total", size(t)))
+        .unwrap_or_else(|| strings::FREE().to_string());
+    // Under the auto-clean threshold the field turns to the warning tone.
+    let tone = match model.free() {
+        Some(free) if free < LOW_FREE => Tone::Warn,
+        Some(_) => Tone::Good,
+        None => Tone::Muted,
+    };
+    let mut hero = Hero::new(tone, strings::FOLDER_DISK(), free);
+    // Only a disk short of room fills the field; the button follows the field.
+    hero.loud = tone == Tone::Warn;
+    hero.unit = Some(of.into());
+    hero.line = model.schedule().map(Into::into);
+    let field = (tone, hero.loud);
+    // A run on breatherd turns the action into its status; a finished one sits beside the action.
+    hero.action = Some(match model.running() {
+        Some(now) => {
+            if let Some(subject) = inflight::subject(&now.verb) {
+                hero.line = Some(subject.into());
+            }
+            run::status(disk, now, state.now_ms(), field, cx)
+        }
+        None => {
+            let on_clean = move |_: &ClickEvent, _: &mut Window, cx: &mut App| clean.clean_now(cx);
+            let button = if hero.loud {
+                hero::field_button("disk-clean-now", model.clean_label(), tone, on_clean, cx)
+            } else {
+                theme::primary_button("disk-clean-now", model.clean_label(), on_clean, cx)
+            };
+            match state.result() {
+                Some(result) => run::with_result(button, &result, field, cx),
+                None => button,
+            }
+        }
+    });
+    let header = hero::render(hero, cx);
+    let confirm = (state.confirm_clean() && model.running().is_none()).then(|| {
         let (yes, no) = (disk.clone(), disk.clone());
         confirm_bar(
             ("confirm-clean-yes", "confirm-clean-no"),
-            strings::CONFIRM_CLEAN,
+            strings::CONFIRM_CLEAN(),
+            strings::CONFIRM(),
             &c,
             move |cx| yes.confirm_clean_yes(cx),
             move |cx| no.confirm_clean_no(cx),
         )
     });
-    let running = model
-        .running()
-        .map(|now| run_bar(disk, inflight::overview_text(now), now, &c));
     let page = div()
         .flex()
         .flex_col()
         .child(header)
-        .children(running.map(|bar| div().mt_3().flex().child(bar)))
         .children(confirm.map(|bar| div().mt_3().flex().child(bar)));
     if !model.has_data() {
         return page
-            .child(div().mt(px(22.0)).child(muted(strings::NO_REPORT, &c)))
+            .child(div().mt(px(22.0)).child(muted(strings::NO_REPORT(), &c)))
             .into_any_element();
     }
-    page.children(categories(model, &c))
+    // Decisions and caches as two fixed cards, so the page keeps its shape as items come
+    // and go; the cleaning history keeps its fuller, measured block below.
+    let rows = state.rows();
+    // A worktree row is a folder: it can be shown in Finder from its row.
+    let section = |name: &'static str| -> Vec<CardRow> {
+        rows.iter()
+            .filter(|r| r.section == Some(name))
+            .enumerate()
+            .map(|(i, r)| CardRow {
+                row: r.clone(),
+                action: match parse_key(&r.key) {
+                    RowId::Item(path) => Some(reveal_button(("decide-reveal", i), disk, &path, &c)),
+                    _ => None,
+                },
+                progress: None,
+            })
+            .collect()
+    };
+    let toggle = disk.clone();
+    let caches = Group::new(Some(strings::SEC_CACHES()), section(strings::SEC_CACHES()))
+        .fixed(SLOTS, strings::CACHES_EMPTY())
+        .foldable(Fold {
+            id: "caches-more",
+            open: state.caches_open(),
+            toggle: Rc::new(move |cx| toggle.toggle_caches(cx)),
+        });
+    let groups = vec![
+        Group::new(Some(strings::SEC_DECIDE()), section(strings::SEC_DECIDE()))
+            .fixed(SLOTS, strings::DECIDE_EMPTY()),
+        caches,
+    ];
+    page.children(cards::groups(groups, cx).map(|c| div().mt(px(18.0)).child(c)))
+        .child(history(model, &c, cx))
+        .children(categories(model, &c))
         .children(worktree_list(
-            strings::WOULD_REMOVE_TITLE,
-            Some(strings::WOULD_REMOVE_NOTE),
+            strings::WOULD_REMOVE_TITLE(),
+            Some(strings::WOULD_REMOVE_NOTE()),
             &model.would_remove(),
             &c,
         ))
-        .children(worktree_list(strings::HELD_TITLE, None, &model.held(), &c))
-        .child(history(model, &c))
+        .children(worktree_list(
+            strings::HELD_TITLE(),
+            None,
+            &model.held(),
+            &c,
+        ))
         .into_any_element()
 }
 
 /// A titled list of worktrees with repo and size; nothing when `rows` is empty.
+/// Row slots each Disk card keeps: four items and the "+N ta yana" line.
+const SLOTS: usize = 5;
+
 fn worktree_list(
     title: &'static str,
     note: Option<&'static str>,
@@ -201,7 +299,7 @@ fn worktree_list(
 
 fn cache_size(cache: &Cache) -> String {
     match (cache.kind, cache.size) {
-        (_, None) => strings::UNMEASURED.to_string(),
+        (_, None) => strings::UNMEASURED().to_string(),
         // du counts APFS clones and pnpm hard links in full: worktrees are an estimate.
         (CategoryKind::Worktrees, Some(b)) => format!("~{}", size(b)),
         (_, Some(b)) => size(b),
@@ -209,38 +307,48 @@ fn cache_size(cache: &Cache) -> String {
 }
 
 fn categories(model: &DiskModel, c: &Colors) -> Option<AnyElement> {
-    let caches = model.caches();
+    // Largest first, and only what holds space: an empty or unmeasured cache is noise here.
+    let mut caches: Vec<&Cache> = model
+        .caches()
+        .iter()
+        .filter(|k| k.size.is_some_and(|s| s > 0))
+        .collect();
+    caches.sort_by_key(|k| std::cmp::Reverse(k.size));
     let measured: u64 = caches.iter().filter_map(|k| k.size).sum();
     if caches.is_empty() {
         return None;
     }
+    let last = caches.len() - 1;
     let bar = div()
-        .mt(px(22.0))
+        .mt(px(18.0))
+        .w_full()
         .flex()
-        .h(px(14.0))
-        .rounded(px(7.0))
-        .overflow_hidden()
-        .gap(px(2.0))
-        .children(
-            caches
-                .iter()
-                .filter(|k| k.size.is_some_and(|s| s > 0))
-                .map(|k| {
-                    let frac = k.size.unwrap_or(0) as f32 / measured.max(1) as f32;
-                    div()
-                        .h_full()
-                        .w(relative(frac))
-                        .bg(c.cats[cache_slot(k.kind)])
-                }),
-        );
-    let cell = |k: &Cache| {
+        .h(px(10.0))
+        .gap(px(3.0))
+        .children(caches.iter().enumerate().map(|(i, k)| {
+            let frac = k.size.unwrap_or(0) as f32 / measured.max(1) as f32;
+            // Shares of the room left after the gaps; GPUI does not clip to the bar's radius,
+            // so the end pieces round their own outer corners.
+            let mut d = div()
+                .h_full()
+                .min_w(px(2.0))
+                .bg(c.cats[cache_slot(k.kind)])
+                .when(i == 0, |d| d.rounded_l(px(4.0)))
+                .when(i == last, |d| d.rounded_r(px(4.0)));
+            // Scaled: grow weights that sum to just under 1 leave part of the room unfilled.
+            d.style().flex_grow = Some(frac * 100.0);
+            d.style().flex_basis = Some(px(0.0).into());
+            d
+        }));
+    let cell = |k: &&Cache| {
         div()
             .flex_1()
             .min_w_0()
             .flex()
             .items_center()
             .gap_2()
-            .py_2()
+            .py(px(8.0))
+            .text_size(px(13.5))
             .border_t_1()
             .border_color(c.line)
             .child(
@@ -262,7 +370,7 @@ fn categories(model: &DiskModel, c: &Colors) -> Option<AnyElement> {
         let blanks = (chunk.len()..3).map(|_| div().flex_1().into_any_element());
         div()
             .flex()
-            .gap(px(28.0))
+            .gap(px(32.0))
             .children(chunk.iter().map(cell))
             .children(blanks)
     });
@@ -271,10 +379,10 @@ fn categories(model: &DiskModel, c: &Colors) -> Option<AnyElement> {
         .zip(model.total())
         .map(|(free, total)| total.saturating_sub(free).saturating_sub(measured))
         .filter(|rest| *rest > 0)
-        .map(|rest| fill(strings::REST_NOTE, "rest", size(rest)));
+        .map(|rest| fill(strings::REST_NOTE(), "rest", size(rest)));
     let note = match rest {
-        Some(rest) => format!("{rest} {}", strings::WORKTREE_NOTE),
-        None => strings::WORKTREE_NOTE.to_string(),
+        Some(rest) => format!("{rest} {}", strings::WORKTREE_NOTE()),
+        None => strings::WORKTREE_NOTE().to_string(),
     };
     Some(
         div()
@@ -299,17 +407,22 @@ fn categories(model: &DiskModel, c: &Colors) -> Option<AnyElement> {
     )
 }
 
-fn history_line(h: &HistoryLine, now_ms: i64, c: &Colors) -> AnyElement {
+/// A line of the history card; a click opens its run's page.
+fn history_line(i: usize, h: &HistoryLine, now_ms: i64, c: &Colors) -> AnyElement {
     let freed_color = match h.freed {
         Some(Some(_)) => c.good,
         _ => c.text_muted,
     };
+    let row = key(&RowId::Log(i));
     div()
+        .id(("disk-history-line", i))
+        .test_support()
+        .cursor_pointer()
+        .on_click(move |_, window, cx| window.dispatch_action(Box::new(SelectRow(row.clone())), cx))
         .flex()
+        .items_center()
         .gap_4()
-        .py(px(10.0))
-        .border_t_1()
-        .border_color(c.line)
+        .w_full()
         .child(
             div()
                 .w(px(110.0))
@@ -334,30 +447,39 @@ fn history_line(h: &HistoryLine, now_ms: i64, c: &Colors) -> AnyElement {
         .into_any_element()
 }
 
-fn history(model: &DiskModel, c: &Colors) -> AnyElement {
+fn history(model: &DiskModel, c: &Colors, cx: &App) -> AnyElement {
     let lines = model.history();
+    // A card like the ones above it, titled the same way.
+    let rows = if lines.is_empty() {
+        vec![muted(strings::HISTORY_EMPTY(), c).into_any_element()]
+    } else {
+        lines
+            .iter()
+            .enumerate()
+            .map(|(i, h)| history_line(i, h, model.now_ms(), c))
+            .collect()
+    };
     div()
         .id("disk-history")
-        .mt(px(30.0))
+        .mt(px(18.0))
         .flex()
         .flex_col()
+        .gap(px(8.0))
         .child(
             div()
-                .text_size(px(15.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(theme::text(strings::HISTORY_TITLE, c.text)),
+                .px(px(6.0))
+                .flex()
+                .gap_2()
+                .items_baseline()
+                .text_size(px(13.0))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(theme::text(strings::HISTORY_TITLE(), c.text_muted)),
+                )
+                .child(muted(strings::HISTORY_NOTE(), c)),
         )
-        .child(div().mt_1().mb_2().child(muted(strings::HISTORY_NOTE, c)))
-        .when(lines.is_empty(), |d| {
-            d.child(
-                div()
-                    .py(px(10.0))
-                    .border_t_1()
-                    .border_color(c.line)
-                    .child(muted(strings::HISTORY_EMPTY, c)),
-            )
-        })
-        .children(lines.iter().map(|h| history_line(h, model.now_ms(), c)))
+        .child(theme::facts_card(rows, cx))
         .into_any_element()
 }
 
@@ -390,7 +512,8 @@ fn fact(f: Fact, c: &Colors) -> AnyElement {
 
 fn confirm_bar(
     (yes_id, no_id): (&'static str, &'static str),
-    question: &'static str,
+    question: impl Into<SharedString>,
+    yes_label: &'static str,
     c: &Colors,
     yes: impl Fn(&mut App) + 'static,
     no: impl Fn(&mut App) + 'static,
@@ -410,7 +533,7 @@ fn confirm_bar(
         .child(div().pr_2().child(theme::text(question, c.text)))
         .child(theme::quiet_button(
             yes_id,
-            strings::CONFIRM,
+            yes_label,
             c.critical,
             move |_, _, cx| yes(cx),
         ))
@@ -424,7 +547,7 @@ fn confirm_bar(
                 .cursor_pointer()
                 .hover(move |d| d.bg(hover))
                 .on_click(move |_, _, cx| no(cx))
-                .child(theme::text(strings::CANCEL, c.text_muted)),
+                .child(theme::text(strings::CANCEL(), c.text_muted)),
         )
         .into_any_element()
 }
@@ -459,13 +582,13 @@ fn actions(disk: &Disk, path: &str, c: &Colors) -> AnyElement {
         .gap(px(10.0))
         .child(theme::quiet_button(
             "disk-delete",
-            strings::DELETE,
+            strings::DELETE(),
             c.critical,
             move |_, _, cx| del.delete(&p1, cx),
         ))
         .child(theme::quiet_button(
             "disk-lighten",
-            strings::LIGHTEN,
+            strings::LIGHTEN(),
             c.series[0],
             move |_, _, cx| light.lighten(&p2, cx),
         ))
@@ -479,7 +602,7 @@ fn actions(disk: &Disk, path: &str, c: &Colors) -> AnyElement {
                 .cursor_pointer()
                 .hover(move |d| d.bg(hover))
                 .on_click(move |_, _, cx| keep.keep(&p3, cx))
-                .child(muted(strings::KEEP, c)),
+                .child(muted(strings::KEEP(), c)),
         )
         .into_any_element()
 }
@@ -487,62 +610,59 @@ fn actions(disk: &Disk, path: &str, c: &Colors) -> AnyElement {
 fn item(disk: &Disk, state: &DiskState, r: &WorktreeRow, cx: &App) -> AnyElement {
     let c = theme::colors(cx);
     let model = state.model();
-    let reason = if r.verdict == Verdict::Decide {
-        theme::text(format!("{}: {}", strings::SEC_DECIDE, why(r)), c.warning)
+    // A worktree waiting on a decision leads with the warning tone, the rest stay quiet.
+    let (tone, line) = if r.verdict == Verdict::Decide {
+        (Tone::Warn, format!("{}: {}", strings::SEC_DECIDE(), why(r)))
     } else {
-        muted(why(r), &c)
+        (Tone::Muted, why(r))
     };
+    let mut lead = Hero::new(
+        tone,
+        format!("{}, {}", repo_name(r), strings::WORKTREE()),
+        worktree_name(r),
+    );
+    lead.title_size = px(30.0);
+    lead.line = Some(line.into());
     let facts = facts::facts(model, r).into_iter().map(|f| fact(f, &c));
 
     let confirm = (state.confirm() == Some(r.path.as_str())).then(|| {
         let (yes, no) = (disk.clone(), disk.clone());
         confirm_bar(
             ("confirm-yes", "confirm-no"),
-            strings::CONFIRM_DELETE,
+            strings::CONFIRM_DELETE(),
+            strings::CONFIRM(),
             &c,
             move |cx| yes.confirm_yes(cx),
             move |cx| no.confirm_no(cx),
         )
     });
+    // One run at a time: its state and stop replace the actions.
+    let running = model.running_for(&r.path);
+    if running.is_none() {
+        lead.action = Some(actions(disk, &r.path, &c));
+    }
+    lead.title_size = px(44.0);
     div()
         .flex()
         .flex_col()
-        .child(muted(
-            format!("{}, {}", repo_name(r), strings::WORKTREE),
-            &c,
-        ))
-        .child(
+        .child(hero::render(lead, cx))
+        .children(running.map(|now| {
             div()
-                .mt(px(2.0))
-                .mb(px(6.0))
-                .text_size(px(22.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(theme::text(worktree_name(r), c.text)),
-        )
-        .child(reason)
-        .child(match model.running_for(&r.path) {
-            // One run at a time: its state and stop replace the actions.
-            Some(now) => div()
                 .mt(px(18.0))
                 .flex()
                 .child(run_bar(disk, inflight::state_text(now), now, &c))
-                .into_any_element(),
-            None => actions(disk, &r.path, &c),
-        })
+        }))
         .children(confirm.map(|bar| div().mt_3().flex().child(bar)))
         .child(
             div()
-                .mt(px(22.0))
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .children(facts),
+                .mt(px(18.0))
+                .child(theme::facts_card(facts.collect(), cx)),
         )
         .child(
             div()
                 .mt(px(22.0))
                 .max_w(NOTE_MAX_W)
-                .child(muted(strings::ARCHIVE_NOTE, &c)),
+                .child(muted(strings::ARCHIVE_NOTE(), &c)),
         )
         .into_any_element()
 }
@@ -597,7 +717,7 @@ fn more(disk: &Disk, model: &DiskModel, cx: &App) -> AnyElement {
                 .mb_2()
                 .text_size(px(15.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(theme::text(strings::MORE_PAGE, c.text)),
+                .child(theme::text(strings::MORE_PAGE(), c.text)),
         )
         .children(lines)
         .into_any_element()

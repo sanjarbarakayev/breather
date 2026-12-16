@@ -21,7 +21,7 @@ use crate::strings;
 pub enum Click {
     Job(MenuAction),
     Open,
-    Inbox,
+    Settings,
     Quit,
 }
 
@@ -34,7 +34,7 @@ impl Click {
             Click::Job(MenuAction::Stop(JobRef::Queue(id))) => format!("stop:q:{id}"),
             Click::Job(MenuAction::Stop(JobRef::Pid(pid))) => format!("stop:pid:{pid}"),
             Click::Open => "open".to_string(),
-            Click::Inbox => "inbox".to_string(),
+            Click::Settings => "settings".to_string(),
             Click::Quit => "quit".to_string(),
         }
     }
@@ -43,7 +43,7 @@ impl Click {
         let parts: Vec<&str> = text.split(':').collect();
         match parts.as_slice() {
             ["open"] => Some(Click::Open),
-            ["inbox"] => Some(Click::Inbox),
+            ["settings"] => Some(Click::Settings),
             ["quit"] => Some(Click::Quit),
             ["allow", id] => Some(Click::Job(MenuAction::Allow(id.parse().ok()?))),
             ["stop", "q", id] => Some(Click::Job(MenuAction::Stop(JobRef::Queue(
@@ -128,10 +128,6 @@ impl StatusItem {
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
         menu.addItem(&self.label(&model.zone_line));
-        if let Some(n) = model.inbox {
-            let text = strings::MENU_INBOX.replace("{n}", &n.to_string());
-            menu.addItem(&self.action(&text, Click::Inbox, true));
-        }
         if !model.jobs.is_empty() {
             menu.addItem(&NSMenuItem::separatorItem(mtm));
         }
@@ -142,8 +138,9 @@ impl StatusItem {
             menu.addItem(&self.label(&strings::more_jobs(n)));
         }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        menu.addItem(&self.action(strings::OPEN_BREATHER, Click::Open, true));
-        menu.addItem(&self.action(strings::QUIT, Click::Quit, true));
+        menu.addItem(&self.action(strings::OPEN_BREATHER(), Click::Open, true));
+        menu.addItem(&self.action(strings::SETTINGS_MENU(), Click::Settings, true));
+        menu.addItem(&self.action(strings::QUIT(), Click::Quit, true));
         menu
     }
 

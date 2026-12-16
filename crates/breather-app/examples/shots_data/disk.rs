@@ -1,9 +1,10 @@
 //! Storage reports for the Disk screenshots: the prototype's numbers on today's clock.
 
 use breather_proto::storage::{
-    Category, CategoryKind, Kind, Outcome, Reason, Report, RunKind, StepKind, StepResult, Verdict,
-    WorktreeRow,
+    Category, CategoryEntry, CategoryKind, Kind, Outcome, Reason, Report, RunKind, Skip, StepKind,
+    StepResult, Verdict, WorktreeRow,
 };
+use breather_proto::{StorageNow, StorageRunState, StorageVerb};
 
 const GB: u64 = 1_000_000_000;
 const DAY: i64 = 86_400_000;
@@ -114,6 +115,75 @@ fn cat(kind: CategoryKind, label: Option<&str>, gb: f64) -> Category {
         label: label.map(str::to_string),
         size_estimate: Some((gb * GB as f64) as u64),
         skipped: None,
+        entries: vec![],
+        entries_more: 0,
+    }
+}
+
+/// `(repo, folder, GB, days untouched)`; `in_use` and `tracked` say why one cannot go.
+fn build_entries(now: i64) -> Vec<CategoryEntry> {
+    let rows: [(&str, &str, f64, i64); 9] = [
+        ("breather", "native/target", 14.2, 1),
+        ("web-ui", "node_modules", 6.1, 41),
+        ("icons", "node_modules", 4.8, 23),
+        ("breather", "node_modules", 3.9, 0),
+        ("crm-front", "node_modules", 3.2, 67),
+        ("crm-front", ".next", 2.4, 67),
+        ("ledger", "node_modules", 2.1, 19),
+        ("breather-site", "dist", 0.9, 6),
+        ("e-imzo-demo", "node_modules", 0.7, 112),
+    ];
+    rows.iter()
+        .map(|(repo, dir, gb, days)| CategoryEntry {
+            path: format!("{HOME}/dev/{repo}/{dir}"),
+            label: format!("{repo}/{}", dir.rsplit('/').next().unwrap_or(dir)),
+            size: Some((gb * GB as f64) as u64),
+            touched_ms: Some(now - days * DAY - 3_600_000),
+            removable: *repo != "ledger",
+            blocked: match (*repo, *days) {
+                (_, 0) => Some(Skip::InUse),
+                ("ledger", _) => Some(Skip::Tracked),
+                _ => None,
+            },
+        })
+        .collect()
+}
+
+/// The report keeps only the largest entries; the rest are counted.
+fn with_entries(mut c: Category, entries: Vec<CategoryEntry>) -> Category {
+    c.entries = entries;
+    c.entries_more = 6;
+    c
+}
+
+/// The clean the user just started, 80 seconds in.
+pub fn running(now: i64) -> StorageNow {
+    StorageNow {
+        verb: StorageVerb::Clean,
+        since_ms: now - 85_000,
+        queue_id: Some(41),
+        state: StorageRunState::Running {
+            started_ms: now - 80_000,
+        },
+    }
+}
+
+/// The clean that finished two minutes ago: what the hero reports.
+pub fn just_cleaned(now: i64) -> Report {
+    Report {
+        kind: RunKind::Clean,
+        started_ms: now - 4 * 60_000,
+        finished_ms: now - 2 * 60_000,
+        free_before: Some(46 * GB),
+        free_after: Some(46 * GB + 445_000_000),
+        steps: vec![
+            step(StepKind::PnpmStorePrune, Some(0.3)),
+            step(StepKind::NpmCacheClean, Some(0.145)),
+            step(StepKind::BuildCaches, Some(0.0)),
+        ],
+        worktrees: vec![],
+        categories: vec![],
+        log: vec![],
     }
 }
 
@@ -124,6 +194,7 @@ fn step(kind: StepKind, freed: Option<f64>) -> StepResult {
         detail: String::new(),
         skipped: None,
         paths: vec![],
+        entry: None,
     }
 }
 
@@ -150,9 +221,16 @@ pub fn log(now: i64) -> Vec<Report> {
                 18.0,
             ),
             cat(CategoryKind::PnpmStore, None, 29.0),
-            cat(CategoryKind::BuildOutput, None, 9.8),
+            with_entries(
+                cat(CategoryKind::BuildOutput, None, 38.3),
+                build_entries(now),
+            ),
             cat(CategoryKind::Docker, None, 7.1),
             cat(CategoryKind::NpmCache, None, 5.1),
+            cat(CategoryKind::LibraryCaches, None, 4.2),
+            cat(CategoryKind::DerivedData, None, 2.6),
+            cat(CategoryKind::PlaywrightBrowsers, None, 1.9),
+            cat(CategoryKind::StremioCache, None, 0.8),
         ],
         log: vec![],
     };
@@ -178,6 +256,11 @@ pub fn log(now: i64) -> Vec<Report> {
             step(StepKind::PnpmStorePrune, Some(10.9)),
             step(StepKind::NpmCacheClean, Some(3.1)),
             step(StepKind::Worktrees, Some(1.7)),
+            step(StepKind::BuildCaches, Some(0.0)),
+            StepResult {
+                skipped: Some(Skip::DockerNotRunning),
+                ..step(StepKind::Docker, None)
+            },
         ],
         worktrees: removed,
         categories: vec![],

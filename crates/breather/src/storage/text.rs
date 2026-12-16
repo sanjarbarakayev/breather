@@ -3,8 +3,8 @@
 use std::fmt::Write;
 
 use breather_proto::storage::{
-    Category, CategoryKind, Outcome, Reason, Report, RunKind, Skip, StepKind, StepResult, Verdict,
-    WorktreeRow,
+    Category, CategoryEntry, CategoryKind, Outcome, Reason, Report, RunKind, Skip, StepKind,
+    StepResult, Verdict, WorktreeRow,
 };
 
 const DAY_MS: i64 = 86_400_000;
@@ -40,6 +40,7 @@ fn step_name(kind: StepKind) -> &'static str {
         StepKind::Lighten => "lighten",
         StepKind::Delete => "delete",
         StepKind::Keep => "keep",
+        StepKind::Remove => "remove",
     }
 }
 
@@ -55,6 +56,18 @@ fn skip_text(skip: &Skip) -> String {
         Skip::SnoozesUnreadable => "snoozes.json is unreadable, repair it".into(),
         Skip::AppRunning { app } => format!("{app} is running"),
         Skip::PlaywrightLinksUnreadable => "Playwright's .links could not be read".into(),
+        Skip::NotAllowed => "not an allowed path for its category".into(),
+        Skip::Gone => "no longer there".into(),
+        Skip::NotADirectory => "a symlink or a file, not a folder".into(),
+        Skip::Tracked => "git does not report it ignored".into(),
+        Skip::GitUnreadable => "git could not tell whether it is ignored".into(),
+        Skip::InUse => "a process works inside".into(),
+        Skip::ProcessesUnreadable => "running processes could not be listed".into(),
+        Skip::RemoveFailed => "removing failed".into(),
+        Skip::NestedRepo => "a git repo or worktree lives inside".into(),
+        Skip::Unreadable => "its contents could not all be checked".into(),
+        Skip::Recent => "touched in the last 14 days, or the time could not be read".into(),
+        Skip::Stopped => "the run was stopped".into(),
     }
 }
 
@@ -116,6 +129,7 @@ fn header(r: &Report) -> String {
         RunKind::Clean => "clean",
         RunKind::DryRun => "dry run",
         RunKind::Act => "act",
+        RunKind::Remove => "remove",
     };
     let free = match (r.kind, r.free_before, r.free_after) {
         // One reading only: what other processes did meanwhile is not ours to claim.
@@ -157,6 +171,10 @@ fn would(r: &Report, kind: StepKind) -> Option<String> {
 }
 
 fn step_line(out: &mut String, r: &Report, s: &StepResult) {
+    if let Some(e) = &s.entry {
+        entry_line(out, s, e);
+        return;
+    }
     let status = match (&s.skipped, would(r, s.kind)) {
         (Some(Skip::DryRun), _) if !s.paths.is_empty() => {
             format!("would remove {} folders", s.paths.len())
@@ -168,6 +186,27 @@ fn step_line(out: &mut String, r: &Report, s: &StepResult) {
     let _ = writeln!(out, "{}: {status}", step_name(s.kind));
     for p in &s.paths {
         let _ = writeln!(out, "  {p}");
+    }
+}
+
+/// One path of a `Remove` run.
+fn entry_line(out: &mut String, s: &StepResult, e: &CategoryEntry) {
+    let about = e
+        .size
+        .map(|n| format!(", about {}", size(n)))
+        .unwrap_or_default();
+    let _ = match &s.skipped {
+        None => writeln!(
+            out,
+            "removed {} ({}{about}, {})",
+            e.label,
+            e.path,
+            freed(s.freed_measured)
+        ),
+        Some(skip) => writeln!(out, "skipped {} ({}): {}", e.label, e.path, skip_text(skip)),
+    };
+    if !s.detail.is_empty() {
+        let _ = writeln!(out, "  error: {}", s.detail);
     }
 }
 
@@ -308,7 +347,7 @@ pub fn render(r: &Report) -> String {
     for note in &r.log {
         let _ = writeln!(out, "note: {note}");
     }
-    if r.kind != RunKind::Act {
+    if !matches!(r.kind, RunKind::Act | RunKind::Remove) {
         let _ = writeln!(out, "decide: {} worktrees need a decision", decide_count(r));
     }
     out

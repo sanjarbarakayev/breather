@@ -41,6 +41,10 @@ pub fn discover(
         });
     }
 
+    // Every Codex worktree names its repo again; list each repo's worktrees once.
+    let mut seen = std::collections::HashSet::new();
+    repos.retain(|r| seen.insert(r.clone()));
+
     let mut found: Vec<(PathBuf, PathBuf)> = Vec::new();
     for repo in repos {
         let Some(list) = git.out(&repo, &["worktree", "list", "--porcelain"]) else {

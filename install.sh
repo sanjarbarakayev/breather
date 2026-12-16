@@ -109,6 +109,11 @@ fi
 
 REF="${1:-HEAD}"
 REVISION="$(git -C "$REPO_ROOT" rev-parse --verify "$REF^{commit}")" || die "unknown ref: $REF"
+# A build not yet on main shows its commit after the version (0.1.0+eb94c108).
+BUILD_COMMIT=""
+git -C "$REPO_ROOT" merge-base --is-ancestor "$REVISION" origin/main 2>/dev/null ||
+  BUILD_COMMIT="${REVISION:0:8}"
+BUILD_NUMBER="$(git -C "$REPO_ROOT" rev-list --count "$REVISION")"
 
 app_is_ours_or_free || die "$APP_DIR exists and is not our bundle (CFBundleIdentifier is not $APP_LABEL); move it away first"
 link_is_ours_or_free || die "$LINK exists and is not our symlink to $BIN_DIR/breather; move it away first"
@@ -165,6 +170,8 @@ git -C "$REPO_ROOT" archive "$REVISION" | tar -x -C "$STAGE"
   }
   # breatherd alone, so features unified with GPUI never reach the daemon.
   build -p breatherd
+  # The app shows this commit in its version line.
+  export BREATHER_BUILD_COMMIT="$BUILD_COMMIT"
   build -p breather -p breather-app
 )
 [ -x "$STAGE/target/release/breatherd" ] || die "build produced no breatherd binary"
@@ -193,6 +200,7 @@ chmod 755 "$APP_NEW/Contents/MacOS/breather-app"
 mkdir -p "$APP_NEW/Contents/Resources"
 cp "$STAGE/app/AppIcon.icns" "$APP_NEW/Contents/Resources/AppIcon.icns"
 sed -e "s|__VERSION__|$(sed_escape "$VERSION")|g" \
+  -e "s|__BUILD__|$BUILD_NUMBER|g" \
   "$STAGE/app/Info.plist.template" >"$APP_NEW/Contents/Info.plist"
 plutil -lint "$APP_NEW/Contents/Info.plist" >/dev/null || die "rendered Info.plist is not valid"
 chmod 755 "$APP_NEW"
@@ -262,7 +270,7 @@ lctl bootstrap "$DOMAIN" "$PLIST" \
 BREATHERD_DOWN=0
 lctl bootstrap "$DOMAIN" "$APP_PLIST" \
   || die "app bootstrap failed ($LABEL is running). Retry: launchctl bootstrap $DOMAIN $APP_PLIST"
-echo "installed $LABEL and $APP_LABEL from $REF ${REVISION:0:12}"
+echo "installed Breather $VERSION${BUILD_COMMIT:++$BUILD_COMMIT} ($LABEL and $APP_LABEL) from $REF ${REVISION:0:12}"
 echo "binaries: $BIN_DIR, client: $LINK, app: $APP_DIR, logs: $LOG_FILE, $APP_LOG"
 echo "Claude plugin copied to $BREATHER_HOME/claude-plugin. To install it, run:"
 echo "  claude plugin marketplace add $BREATHER_HOME/claude-plugin"

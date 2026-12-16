@@ -2,7 +2,6 @@
 //! (bad input, daemon down, a panic) ends in exit 0 with no output, and the command runs as is.
 
 mod context;
-mod inbox;
 mod post;
 mod pre;
 mod session_start;
@@ -33,11 +32,6 @@ enum Event {
     PostToolUse,
     PostToolUseFailure,
     SessionStart,
-    PermissionRequest,
-    Notification,
-    UserPromptSubmit,
-    Stop,
-    SessionEnd,
 }
 
 impl Event {
@@ -47,11 +41,6 @@ impl Event {
             "post-tool-use" => Some(Self::PostToolUse),
             "post-tool-use-failure" => Some(Self::PostToolUseFailure),
             "session-start" => Some(Self::SessionStart),
-            "permission-request" => Some(Self::PermissionRequest),
-            "notification" => Some(Self::Notification),
-            "user-prompt-submit" => Some(Self::UserPromptSubmit),
-            "stop" => Some(Self::Stop),
-            "session-end" => Some(Self::SessionEnd),
             _ => None,
         }
     }
@@ -62,11 +51,6 @@ impl Event {
             Self::PostToolUse => "post-tool-use",
             Self::PostToolUseFailure => "post-tool-use-failure",
             Self::SessionStart => "session-start",
-            Self::PermissionRequest => "permission-request",
-            Self::Notification => "notification",
-            Self::UserPromptSubmit => "user-prompt-submit",
-            Self::Stop => "stop",
-            Self::SessionEnd => "session-end",
         }
     }
 
@@ -76,11 +60,6 @@ impl Event {
             Self::PostToolUse => "PostToolUse",
             Self::PostToolUseFailure => "PostToolUseFailure",
             Self::SessionStart => "SessionStart",
-            Self::PermissionRequest => "PermissionRequest",
-            Self::Notification => "Notification",
-            Self::UserPromptSubmit => "UserPromptSubmit",
-            Self::Stop => "Stop",
-            Self::SessionEnd => "SessionEnd",
         }
     }
 }
@@ -230,17 +209,10 @@ fn handle(event: Option<&str>) {
     };
     record(event, &input);
     let env = Env::from_process();
-    inbox::report_call(event, &input, &env);
     let out = match event {
         Event::PreToolUse => pre::pre(&input, &env),
         Event::PostToolUse | Event::PostToolUseFailure => post::post(event, &input, &env),
         Event::SessionStart => session_start::session_start(&env),
-        // Observe only: PermissionRequest output could be read as a decision.
-        Event::PermissionRequest
-        | Event::Notification
-        | Event::UserPromptSubmit
-        | Event::Stop
-        | Event::SessionEnd => None,
     };
     if let Some(out) = out {
         let _ = writeln!(io::stdout().lock(), "{out}");
@@ -261,7 +233,7 @@ mod tests {
     fn recorded_input_drops_transcript_path_and_private_text() {
         let input = serde_json::json!({
             "session_id": "s1",
-            "hook_event_name": "PermissionRequest",
+            "hook_event_name": "PreToolUse",
             "tool_name": "Bash",
             "transcript_path": "/u/t.jsonl",
             "prompt": "secret prompt",
@@ -274,7 +246,7 @@ mod tests {
             kept,
             serde_json::json!({
                 "session_id": "s1",
-                "hook_event_name": "PermissionRequest",
+                "hook_event_name": "PreToolUse",
                 "tool_name": "Bash",
             })
         );

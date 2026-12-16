@@ -52,6 +52,7 @@ fn step(kind: StepKind, freed: Option<i64>) -> StepResult {
         detail: String::new(),
         skipped: None,
         paths: vec![],
+        entry: None,
     }
 }
 
@@ -179,6 +180,8 @@ fn worktree_categories_add_up_into_one() {
         label: label.map(str::to_string),
         size_estimate: size,
         skipped: None,
+        entries: vec![],
+        entries_more: 0,
     };
     scan.categories = vec![
         cat(CategoryKind::Worktrees, Some("/r/breather"), Some(70 * GB)),
@@ -283,7 +286,7 @@ fn expanded_list_ends_with_a_show_less_row() {
     let all = m.rows(true);
     let last = all
         .iter()
-        .rfind(|r| r.section == Some(crate::strings::SEC_DECIDE));
+        .rfind(|r| r.section == Some(crate::strings::SEC_DECIDE()));
     let last = last.expect("decide rows");
     assert_eq!(
         (last.id.clone(), last.title.as_str()),
@@ -300,8 +303,8 @@ fn expanded_list_ends_with_a_show_less_row() {
 #[test]
 fn schedule_line_follows_the_auto_setting() {
     let m = |auto| DiskModel::of_reports(&[], None, NOW).with_auto(auto);
-    assert_eq!(m(Some(false)).schedule(), Some(strings::AUTO_OFF));
-    assert_eq!(m(Some(true)).schedule(), Some(strings::NEXT_CLEAN));
+    assert_eq!(m(Some(false)).schedule(), Some(strings::AUTO_OFF()));
+    assert_eq!(m(Some(true)).schedule(), Some(strings::NEXT_CLEAN()));
     // Unknown (breatherd down): no claim either way.
     assert_eq!(m(None).schedule(), None);
 }
@@ -331,12 +334,32 @@ fn a_dry_run_lists_what_it_would_remove_and_holds() {
 fn the_clean_button_runs_a_dry_run_until_reviewed() {
     let m = DiskModel::of_reports(&[], None, NOW);
     assert!(!m.has_data());
-    assert_eq!(m.clean_label(), strings::REVIEW_RUN);
+    assert_eq!(m.clean_label(), strings::REVIEW_RUN());
     assert_eq!(
         m.clone().with_reviewed(None).clean_label(),
-        strings::REVIEW_RUN
+        strings::REVIEW_RUN()
     );
     let reviewed = m.with_reviewed(Some(true));
-    assert_eq!(reviewed.clean_label(), strings::CLEAN_NOW);
+    assert_eq!(reviewed.clean_label(), strings::CLEAN_NOW());
     assert!(reviewed.reviewed());
+}
+
+#[test]
+fn a_long_removal_is_one_history_line_and_its_page_lists_every_path() {
+    use crate::disk::outcome::tests::removed;
+    let mut gone = report(RunKind::Remove, NOW - 1_000, vec![]);
+    gone.steps = (0..5)
+        .map(|i| removed(&format!("r{i}/dist"), Some(100_000_000), None))
+        .collect();
+    let m = DiskModel::of_reports(std::slice::from_ref(&gone), None, NOW);
+    let whats: Vec<&str> = m.history().iter().map(|h| h.what.as_str()).collect();
+    assert_eq!(whats, ["5 folders removed"]);
+    assert_eq!(m.history()[0].freed, Some(Some(500_000_000)));
+    assert_eq!(m.history()[0].detail, "manual, with your approval");
+    let run = m.run_of(0).expect("the run behind the line");
+    assert_eq!(super::report_lines(run, true).len(), 5);
+    let result = m.result(NOW).expect("a fresh result");
+    assert_eq!(result.text, "5 folders removed: 500 MB freed");
+    assert_eq!(result.line, Some(0));
+    assert!(m.result(NOW + 10 * 60_000).is_none());
 }

@@ -163,7 +163,6 @@ fn roundtrip_every_new_response() {
             sample: None,
             jobs: vec![],
             queue: view,
-            inbox: Default::default(),
         },
     ];
     for r in resps {
@@ -204,7 +203,6 @@ fn phase1_status_response_without_queue_parses() {
             sample: None,
             jobs: vec![],
             queue: QueueView::default(),
-            inbox: Default::default(),
         }
     );
 }

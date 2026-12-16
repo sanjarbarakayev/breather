@@ -14,7 +14,7 @@ use crate::machine::module::Machine;
 use crate::menubar::app_window;
 use crate::shell::Shell;
 use center::Center;
-pub use rules::{Note, Notifier, local_hour};
+pub use rules::{Note, Notifier, is_quiet, local_hour};
 
 /// A clicked note: the folder and row it points at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,14 +74,56 @@ pub fn install(
     }
     let state = RefCell::new((notifier, seed));
     machine
-        .observe(cx, move |m, _| {
+        .observe(cx, move |m, cx| {
             let next = m.state().shared_model();
             let (notifier, prev) = &mut *state.borrow_mut();
             let notes = notifier.step(prev, &next, local_hour());
             *prev = next;
-            for note in &notes {
+            let chosen = crate::settings::get(cx);
+            for note in notes.iter().filter(|n| wanted(n, &chosen)) {
                 center.deliver(note);
             }
         })
         .detach();
+}
+
+/// Whether the user left this kind of note switched on in Settings.
+fn wanted(note: &Note, s: &crate::settings::Settings) -> bool {
+    use crate::strings::{NOTE_DISK_LOW_TITLE, NOTE_RED_TITLE, NOTE_STALL_TITLE, NOTE_WAIT_TITLE};
+    match note.title.as_str() {
+        t if t == NOTE_RED_TITLE() => s.notify_red,
+        t if t == NOTE_STALL_TITLE() || t == NOTE_WAIT_TITLE() => s.notify_failed,
+        t if t == NOTE_DISK_LOW_TITLE() => s.notify_disk,
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::{Note, wanted};
+    use crate::settings::Settings;
+
+    fn note(title: &str) -> Note {
+        Note {
+            title: title.to_string(),
+            body: String::new(),
+            folder: "mac",
+            row_key: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_switched_off_kind_is_not_delivered() {
+        let off = Settings {
+            notify_red: false,
+            notify_disk: false,
+            ..Settings::default()
+        };
+        assert!(!wanted(&note(crate::strings::NOTE_RED_TITLE()), &off));
+        assert!(!wanted(&note(crate::strings::NOTE_DISK_LOW_TITLE()), &off));
+        assert!(wanted(
+            &note(crate::strings::NOTE_STALL_TITLE()),
+            &Settings::default()
+        ));
+    }
 }

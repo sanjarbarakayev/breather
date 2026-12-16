@@ -80,11 +80,15 @@ pub fn when(ms: i64, now_ms: i64) -> String {
     };
     let same = |a: LocalStamp| (a.year, a.month, a.day) == (t.year, t.month, t.day);
     let day = if same(today) {
-        crate::strings::TODAY.to_string()
+        crate::strings::TODAY().to_string()
     } else if same(yday) {
-        crate::strings::YESTERDAY.to_string()
+        crate::strings::YESTERDAY().to_string()
     } else {
-        format!("{} {}", crate::strings::MONTHS[t.month], t.day)
+        let month = crate::strings::MONTHS()[t.month];
+        match crate::strings::language() {
+            crate::settings::Language::English => format!("{month} {}", t.day),
+            crate::settings::Language::Uzbek => format!("{}-{month}", t.day),
+        }
     };
     format!("{day} {:02}:{:02}", t.hour, t.minute)
 }
@@ -94,13 +98,14 @@ pub fn duration(ms: u64) -> String {
     if secs < 60 {
         return format!("{secs} s");
     }
+    use crate::strings::{UNIT_HOUR, UNIT_MIN};
     let mins = secs / 60;
     if mins < 60 {
-        return format!("{mins} {}", crate::strings::UNIT_MIN);
+        return format!("{mins} {}", UNIT_MIN());
     }
     match mins % 60 {
-        0 => format!("{} h", mins / 60),
-        m => format!("{} h {m} {}", mins / 60, crate::strings::UNIT_MIN),
+        0 => format!("{} {}", mins / 60, UNIT_HOUR()),
+        m => format!("{} {} {m} {}", mins / 60, UNIT_HOUR(), UNIT_MIN()),
     }
 }
 
@@ -115,9 +120,22 @@ pub fn truncate(s: &str, max_chars: usize) -> String {
     out
 }
 
+/// `path` with `home` shown as `~`, only at a folder boundary (`/Users/a2` is not under `/Users/a`).
+pub fn under_home(path: &str, home: &str) -> String {
+    let home = home.trim_end_matches('/');
+    match path.strip_prefix(home) {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
+            format!("~{rest}")
+        }
+        _ => path.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{clock, disk_gb, duration, gb, local, signed_size, size, truncate, when};
+    use super::{
+        clock, disk_gb, duration, gb, local, signed_size, size, truncate, under_home, when,
+    };
 
     #[test]
     fn disk_sizes() {
@@ -135,7 +153,7 @@ mod tests {
         assert!(when(now - 86_400_000, now).starts_with("yesterday "));
         let old = when(now - 10 * 86_400_000, now);
         assert!(
-            crate::strings::MONTHS.iter().any(|m| old.starts_with(m)),
+            crate::strings::MONTHS().iter().any(|m| old.starts_with(m)),
             "{old}"
         );
     }
@@ -168,5 +186,18 @@ mod tests {
     fn memory_is_binary_disk_is_decimal() {
         assert_eq!(gb(12_348_030_976), "11.5 GB");
         assert_eq!(disk_gb(20_000_000_000), "20.0 GB");
+    }
+
+    #[test]
+    fn home_is_shortened_only_at_a_folder_boundary() {
+        assert_eq!(
+            under_home("/Users/a/dev/breather", "/Users/a"),
+            "~/dev/breather"
+        );
+        assert_eq!(under_home("/Users/a", "/Users/a"), "~");
+        assert_eq!(under_home("/Users/a/x", "/Users/a/"), "~/x");
+        assert_eq!(under_home("/Users/a2/dev", "/Users/a"), "/Users/a2/dev");
+        assert_eq!(under_home("/w/app", ""), "/w/app");
+        assert_eq!(under_home("/w/app", "/"), "/w/app");
     }
 }

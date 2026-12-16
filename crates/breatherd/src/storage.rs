@@ -13,7 +13,7 @@ use std::io;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
-use breather_proto::storage::{Action, Report, RunKind};
+use breather_proto::storage::{Action, CategoryKind, Report, RunKind, RunOrigin};
 use breather_proto::{StorageVerb, Zone};
 
 const GIB: u64 = 1 << 30;
@@ -73,6 +73,8 @@ pub struct StorageTrigger {
     pub last_daily_day: Option<i64>,
     pub running_since_ms: Option<i64>,
     pub running: Option<StorageVerb>,
+    /// Whether breatherd's schedule or a request started the running run.
+    pub running_origin: RunOrigin,
     pub spawn_failed_ms: Option<i64>,
 }
 
@@ -116,18 +118,34 @@ impl StorageTrigger {
 
     /// Clears the running run when this is its report: same kind, begun after the spawn.
     pub fn finished(&mut self, report: &Report) {
+        if self.runs(report) {
+            self.exited();
+        }
+    }
+
+    /// Who started the run that wrote `report`: the running run's origin when it is its
+    /// report, else `Manual` (`breather storage` run by hand).
+    pub fn origin_of(&self, report: &Report) -> RunOrigin {
+        if self.runs(report) {
+            self.running_origin
+        } else {
+            RunOrigin::Manual
+        }
+    }
+
+    /// `report` is the running run's: same kind, begun after the spawn.
+    fn runs(&self, report: &Report) -> bool {
         let (Some(verb), Some(since)) = (&self.running, self.running_since_ms) else {
-            return;
+            return false;
         };
         let kind = match verb {
             StorageVerb::Scan => RunKind::Scan,
             StorageVerb::Clean => RunKind::Clean,
             StorageVerb::DryRun => RunKind::DryRun,
             StorageVerb::Act { .. } => RunKind::Act,
+            StorageVerb::Remove { .. } => RunKind::Remove,
         };
-        if report.kind == kind && report.started_ms >= since {
-            self.exited();
-        }
+        report.kind == kind && report.started_ms >= since
     }
 
     /// A spawn that failed holds off the automatic triggers for `SPAWN_BACKOFF_MS`.
@@ -163,8 +181,28 @@ fn verb_args(verb: &StorageVerb) -> Vec<OsString> {
             }
             v
         }
+        StorageVerb::Remove { kind, paths, bulk } => {
+            let mut v = vec!["remove".into(), "--kind".into()];
+            v.push(remove_kind_arg(*kind).unwrap_or("none").into());
+            if *bulk {
+                v.push("--bulk".into());
+            }
+            v.push("--".into());
+            v.extend(paths.iter().cloned());
+            v
+        }
     };
     words.into_iter().map(OsString::from).collect()
+}
+
+/// `breather storage remove --kind` names; `None` for a category with no removable entries.
+pub fn remove_kind_arg(kind: CategoryKind) -> Option<&'static str> {
+    match kind {
+        CategoryKind::BuildOutput => Some("build-output"),
+        CategoryKind::LibraryCaches => Some("library-caches"),
+        CategoryKind::DerivedData => Some("derived-data"),
+        _ => None,
+    }
 }
 
 /// Starts `<bin>/breather run --context headless --max-wait 1200 -- <bin>/breather storage <verb>` in its
@@ -461,6 +499,32 @@ mod tests {
         assert_eq!(t.last_clean_ms, None);
         assert_eq!(t.last_daily_day, None);
         t.finished(&report(RunKind::DryRun, T0 + 1));
+        assert!(!t.is_running(T0 + 2));
+    }
+
+    #[test]
+    fn remove_verb_passes_kind_and_paths() {
+        let verb = StorageVerb::Remove {
+            kind: CategoryKind::LibraryCaches,
+            paths: vec!["/c/a b".into(), "/c/d".into()],
+            bulk: false,
+        };
+        let want = ["remove", "--kind", "library-caches", "--", "/c/a b", "/c/d"];
+        assert_eq!(verb_args(&verb), want.map(OsString::from));
+        let bulk = StorageVerb::Remove {
+            kind: CategoryKind::DerivedData,
+            paths: vec!["/d".into()],
+            bulk: true,
+        };
+        let want = ["remove", "--kind", "derived-data", "--bulk", "--", "/d"];
+        assert_eq!(verb_args(&bulk), want.map(OsString::from));
+        // A removal is no clean: it neither spaces nor stands in for the daily run.
+        let mut t = StorageTrigger::default();
+        t.started(T0, at(14), &verb);
+        assert_eq!(t.last_clean_ms, None);
+        t.finished(&report(RunKind::Act, T0 + 1));
+        assert!(t.is_running(T0 + 2));
+        t.finished(&report(RunKind::Remove, T0 + 1));
         assert!(!t.is_running(T0 + 2));
     }
 

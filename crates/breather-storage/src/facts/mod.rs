@@ -11,6 +11,7 @@ mod procs;
 #[cfg(test)]
 pub(crate) mod tests;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -18,6 +19,7 @@ use serde::Serialize;
 
 use crate::sessions::{RegistryEntry, SessionIndex, SessionRef, canon};
 use crate::tools::Tools;
+use crate::trace;
 
 pub use discover::discover;
 pub use ignored::{REBUILDABLE_DIRS, REBUILDABLE_NAMES, REBUILDABLE_SUFFIXES, is_rebuildable};
@@ -25,7 +27,7 @@ pub use procs::ProcessCwds;
 
 pub(crate) use activity::{MTIME_WALK_LIMIT, du_bytes, newest_mtime_ms};
 pub(crate) use git::Git;
-pub(crate) use git::{IndexFlags, REFLOG_WINDOW_MS, index_flags, reflog_only};
+pub(crate) use git::{IndexFlags, REFLOG_WINDOW_MS, ignored_untracked, index_flags, reflog_only};
 use git::{base_ref, merge_state};
 use ignored::count_uncommitted;
 pub(crate) use ignored::scan_ignored;
@@ -121,15 +123,20 @@ pub fn collect_with(
     let wt = wt.as_path();
     let mut unknown = Vec::new();
     let git = Git { tools };
+    let mut t = trace::Steps::new("facts");
 
     let registry = index.registry(wt);
     let kind = kind_of(wt, &main, registry.as_ref());
-    if !is_worktree_top(&git, &repo, wt) {
+    if !t.step("top", || is_worktree_top(&git, &repo, wt)) {
         unknown.push(Unknown::Worktree);
     }
 
-    let head = git.out(wt, &["rev-parse", "--verify", "HEAD"]);
-    let branch = git.code(wt, &["symbolic-ref", "-q", "--short", "HEAD"]);
+    let (head, branch) = t.step("head", || {
+        (
+            git.out(wt, &["rev-parse", "--verify", "HEAD"]),
+            git.code(wt, &["symbolic-ref", "-q", "--short", "HEAD"]),
+        )
+    });
     let (branch, detached) = match &branch {
         Some((0, name)) => (Some(name.trim().to_owned()), false),
         Some((1, _)) => (None, true),
@@ -140,12 +147,12 @@ pub fn collect_with(
     }
     let head = head.map(|h| h.trim().to_owned()).unwrap_or_default();
 
-    let base = base_ref(&git, &repo);
+    let base = t.step("base", || base_ref(&git, &repo));
     if base.is_none() {
         unknown.push(Unknown::Base);
     }
     let merge = match (&base, head.is_empty()) {
-        (Some(base), false) => merge_state(&git, &repo, &head, base),
+        (Some(base), false) => t.step("merge", || merge_state(&git, &repo, &head, base)),
         _ => None,
     };
     let (in_base, unmerged) = merge.unwrap_or_else(|| {
@@ -155,48 +162,41 @@ pub fn collect_with(
     let on_remote = match &base {
         Some(base) if in_base => base.starts_with("refs/remotes/"),
         _ if head.is_empty() => false,
-        _ => git
-            .out(&repo, &["branch", "-r", "--contains", &head])
-            .is_some_and(|o| {
-                o.lines()
-                    .any(|l| !l.trim().is_empty() && !l.contains(" -> "))
-            }),
+        _ => t.step("remote", || {
+            git.out(&repo, &["branch", "-r", "--contains", &head])
+                .is_some_and(|o| {
+                    o.lines()
+                        .any(|l| !l.trim().is_empty() && !l.contains(" -> "))
+                })
+        }),
     };
 
-    // One status call for both counts. The flags override repo config
-    // (`status.showUntrackedFiles`, `submodule.*.ignore`); `-uall` lists each path.
-    let status = git.raw(
-        wt,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--ignored=matching",
-            "-uall",
-            "--ignore-submodules=none",
-        ],
-    );
+    let status = t.step("status", || read_status(&git, wt));
     let uncommitted = match &status {
-        Some(o) => count_uncommitted(o, wt, &main),
+        Some(o) => t.step("untracked", || count_uncommitted(o, wt, &main)),
         None => {
             unknown.push(Unknown::Status);
             0
         }
     };
-    let ignored = status.as_deref().map(|o| scan_ignored(o, wt, &main));
+    let ignored = t.step("ignored", || {
+        status.as_deref().map(|o| scan_ignored(o, wt, &main))
+    });
     if ignored.is_none() {
         unknown.push(Unknown::Ignored);
     }
 
-    let last_commit_ms = git
-        .out(wt, &["log", "-1", "--format=%ct", "HEAD"])
-        .and_then(|o| o.trim().parse::<i64>().ok())
-        .map(|s| s * 1000);
+    let last_commit_ms = t.step("last_commit", || read_last_commit(&git, wt));
     if last_commit_ms.is_none() {
         unknown.push(Unknown::LastCommit);
     }
-    let skip = ignored.as_ref().map(|i| &i.rebuildable_dirs);
-    let newest_mtime_ms = newest_mtime_ms(wt, skip, MTIME_WALK_LIMIT).unwrap_or_else(|()| {
+    let skip = ignored
+        .as_ref()
+        .map(|i| t.step("nested", || activity_skip(&git, &repo, wt, kind, i)));
+    let newest = t.step("mtime", || {
+        newest_mtime_ms(wt, skip.as_ref(), MTIME_WALK_LIMIT)
+    });
+    let newest_mtime_ms = newest.unwrap_or_else(|()| {
         unknown.push(Unknown::Activity);
         None
     });
@@ -206,25 +206,30 @@ pub fn collect_with(
         true
     });
 
-    let sessions = index.sessions_for(wt);
+    let sessions = t.step("sessions", || index.sessions_for(wt));
     if index.taints(wt, kind == Kind::Agent) {
         unknown.push(Unknown::Sessions);
     }
-    let flags = index_flags(tools, wt).unwrap_or_else(|| {
+    let flags = t.step("ls_files", || index_flags(tools, wt));
+    let flags = flags.unwrap_or_else(|| {
         unknown.push(Unknown::Index);
         IndexFlags::default()
     });
     let since = now_ms() - REFLOG_WINDOW_MS;
-    let reflog = reflog_only(tools, wt, since).map_or_else(
+    let reflog = t.step("reflog", || reflog_only(tools, wt, since));
+    let reflog = reflog.map_or_else(
         || {
             unknown.push(Unknown::Reflog);
             0
         },
         |(_, count)| count,
     );
-    let locked = git
-        .out(wt, &["rev-parse", "--path-format=absolute", "--git-dir"])
-        .is_some_and(|d| Path::new(d.trim()).join("locked").exists());
+    let locked = t.step("locked", || {
+        git.out(wt, &["rev-parse", "--path-format=absolute", "--git-dir"])
+            .is_some_and(|d| Path::new(d.trim()).join("locked").exists())
+    });
+    let size_estimate = t.step("du", || du_bytes(tools, wt));
+    t.finish(wt);
 
     Facts {
         repo,
@@ -244,7 +249,7 @@ pub fn collect_with(
         process_inside,
         sessions,
         registry,
-        size_estimate: du_bytes(tools, wt),
+        size_estimate,
         locked,
         hidden: flags.hidden.len() as u32,
         submodules: flags.submodules.len() as u32,
@@ -268,6 +273,76 @@ pub(crate) fn is_worktree_top(git: &Git, repo: &Path, wt: &Path) -> bool {
                 .filter_map(|l| l.strip_prefix("worktree "))
                 .any(|p| canon(Path::new(p)) == wt)
         })
+}
+
+/// One status call for both counts. The flags override repo config
+/// (`status.showUntrackedFiles`, `submodule.*.ignore`); `-uall` lists each path.
+fn read_status(git: &Git, wt: &Path) -> Option<Vec<u8>> {
+    git.raw(
+        wt,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--ignored=matching",
+            "-uall",
+            "--ignore-submodules=none",
+        ],
+    )
+}
+
+fn read_last_commit(git: &Git, wt: &Path) -> Option<i64> {
+    git.out(wt, &["log", "-1", "--format=%ct", "HEAD"])
+        .and_then(|o| o.trim().parse::<i64>().ok())
+        .map(|s| s * 1000)
+}
+
+/// Folders the newest-file walk leaves out. A main checkout's nested worktrees
+/// (`.claude/worktrees/*`) have rows of their own.
+fn activity_skip(
+    git: &Git,
+    repo: &Path,
+    wt: &Path,
+    kind: Kind,
+    ignored: &ignored::Ignored,
+) -> BTreeSet<String> {
+    let mut dirs = ignored.rebuildable_dirs.clone();
+    if kind == Kind::Main {
+        dirs.extend(nested_worktrees(git, repo, wt));
+    }
+    dirs
+}
+
+/// A main checkout's `last_active_ms` read now, by the scan's definition. `None` when
+/// any part of it cannot be read, which a caller must take as recent.
+pub(crate) fn main_activity_ms(main: &Path, index: &SessionIndex, tools: &Tools) -> Option<i64> {
+    let main = canon(main);
+    let git = Git { tools };
+    let status = read_status(&git, &main)?;
+    let ignored = scan_ignored(&status, &main, &main);
+    let skip = activity_skip(&git, &main, &main, Kind::Main, &ignored);
+    let commit = read_last_commit(&git, &main)?;
+    let mtime = newest_mtime_ms(&main, Some(&skip), MTIME_WALK_LIMIT).ok()?;
+    if index.taints(&main, false) {
+        return None;
+    }
+    let sessions = index.sessions_for(&main);
+    crate::verdict::newest_ms(Some(commit), mtime, &sessions)
+}
+
+/// Linked worktrees of `repo` inside `wt`, relative to it; empty when git cannot list them.
+fn nested_worktrees(git: &Git, repo: &Path, wt: &Path) -> Vec<String> {
+    let Some(list) = git.out(repo, &["worktree", "list", "--porcelain"]) else {
+        return Vec::new();
+    };
+    list.lines()
+        .filter_map(|l| l.strip_prefix("worktree "))
+        .filter_map(|p| {
+            let p = canon(Path::new(p));
+            let rel = p.strip_prefix(wt).ok()?.to_str()?.to_owned();
+            (!rel.is_empty()).then_some(rel)
+        })
+        .collect()
 }
 
 /// The folder's birth time: `git worktree add` made it, later writes leave it.

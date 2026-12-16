@@ -29,6 +29,7 @@ fn report() -> Report {
             detail: String::new(),
             skipped: Some(Skip::DockerNotRunning),
             paths: vec![],
+            entry: None,
         }],
         worktrees: vec![],
         categories: vec![],
@@ -207,4 +208,15 @@ fn report_with(worktrees: Vec<WorktreeRow>) -> Report {
     r.kind = RunKind::Clean;
     r.worktrees = worktrees;
     r
+}
+
+#[test]
+fn a_summary_keeps_its_origin_and_an_old_one_reads_as_automatic() {
+    use breather_proto::storage::RunOrigin;
+    let manual = ReportSummary::of(&report()).with_origin(RunOrigin::Manual);
+    roundtrip(manual.clone());
+    let mut old = serde_json::to_value(&manual).unwrap();
+    old.as_object_mut().unwrap().remove("origin");
+    let old: ReportSummary = serde_json::from_value(old).unwrap();
+    assert_eq!(old.origin, RunOrigin::Auto);
 }

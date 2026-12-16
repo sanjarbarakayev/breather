@@ -6,7 +6,6 @@ pub mod daemon;
 pub mod freeze;
 pub mod hints;
 pub mod hub;
-pub mod inbox;
 pub mod jobs;
 pub mod log;
 #[cfg(target_os = "macos")]

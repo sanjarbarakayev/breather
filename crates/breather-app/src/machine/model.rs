@@ -3,7 +3,6 @@
 use std::cell::OnceCell;
 use std::sync::Arc;
 
-use breather_proto::inbox::InboxSummary;
 use breather_proto::{FinishedRun, Job, JobRef, QueueEntry, Sample, Zone};
 
 use super::source::{Link, Snapshot};
@@ -19,6 +18,8 @@ pub const RECENT_ROWS: usize = 8;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowId {
     Overview,
+    /// The charts page, reached from the overview's last card.
+    Charts,
     Queue(u64),
     Pid(i32),
     Recent(usize),
@@ -104,9 +105,9 @@ pub struct MachineModel {
     rows: Vec<Row>,
     badge: Option<u32>,
     connected: bool,
-    inbox: InboxSummary,
     live: Vec<LiveJob>,
     folder_summary: String,
+    used_short: Option<String>,
     zone: Option<Zone>,
     samples: Arc<[Sample]>,
     waiting: Vec<WaitingJob>,
@@ -123,7 +124,7 @@ impl MachineModel {
         let mut rows = vec![Row {
             id: RowId::Overview,
             section: None,
-            title: strings::OVERVIEW.to_string(),
+            title: strings::OVERVIEW().to_string(),
             // The folder footer is hidden in the icon rail, so the summary lives here too.
             subtitle: summary(snap),
             trailing: String::new(),
@@ -153,9 +154,12 @@ impl MachineModel {
             rows,
             badge: (pending > 0).then_some(pending),
             connected: matches!(snap.link, Link::Connected),
-            inbox: snap.inbox.clone(),
             live,
             folder_summary: summary(snap),
+            used_short: snap
+                .samples
+                .last()
+                .map(|s| format!("{} GB", gb_num(s.mem_used))),
             zone: snap.samples.last().map(|s| s.zone),
             samples: snap.samples.clone(),
             waiting: snap
@@ -209,17 +213,17 @@ impl MachineModel {
         self.connected
     }
 
-    /// What waits in the Inbox, as the last Status reported it.
-    pub fn inbox(&self) -> &InboxSummary {
-        &self.inbox
-    }
-
     pub fn live_jobs(&self) -> &[LiveJob] {
         &self.live
     }
 
     pub fn folder_summary(&self) -> String {
         self.folder_summary.clone()
+    }
+
+    /// Memory in use for the sidebar, such as `13.4 GB`; none before the first sample.
+    pub fn used_short(&self) -> Option<String> {
+        self.used_short.clone()
     }
 
     pub fn zone(&self) -> Option<Zone> {
@@ -353,9 +357,9 @@ fn summary(snap: &Snapshot) -> String {
             gb_num(s.mem_used),
             s.mem_total as f64 / 1_073_741_824.0,
             snap.queue.waiting.len(),
-            strings::SEC_WAITING.to_lowercase()
+            strings::SEC_WAITING().to_lowercase()
         ),
-        None => strings::BREATHERD_DOWN.to_string(),
+        None => strings::BREATHERD_DOWN().to_string(),
     }
 }
 
@@ -387,13 +391,13 @@ fn running_rows(snap: &Snapshot, now_ms: i64) -> Vec<Row> {
                 .unwrap_or(e.enqueued_ms);
             let mut subtitle = project_line(&e.project, footprint);
             let (trailing, tone) = if queue_frozen(snap, e) {
-                (strings::FROZEN.to_string(), Tone::Danger)
+                (strings::FROZEN().to_string(), Tone::Danger)
             } else if let Some(stall) = &e.stalled {
                 subtitle = stall.reason.clone();
                 let quiet = elapsed(now_ms, stall.since_ms) / 60_000;
                 (
-                    strings::STALLED_FOR
-                        .replace("{state}", strings::STALLED)
+                    strings::STALLED_FOR()
+                        .replace("{state}", strings::STALLED())
                         .replace("{n}", &quiet.to_string()),
                     Tone::Danger,
                 )
@@ -402,7 +406,7 @@ fn running_rows(snap: &Snapshot, now_ms: i64) -> Vec<Row> {
             };
             Row {
                 id: RowId::Queue(e.id),
-                section: Some(strings::SEC_RUNNING),
+                section: Some(strings::SEC_RUNNING()),
                 title: e.kind.clone(),
                 subtitle,
                 trailing,
@@ -419,7 +423,7 @@ fn waiting_rows(snap: &Snapshot) -> Vec<Row> {
         .enumerate()
         .map(|(i, e)| Row {
             id: RowId::Queue(e.id),
-            section: Some(strings::SEC_WAITING),
+            section: Some(strings::SEC_WAITING()),
             title: e.kind.clone(),
             subtitle: project_line(&e.project, waiting_cost(e)),
             trailing: wait_text(e, i),
@@ -447,15 +451,15 @@ fn outside_rows(snap: &Snapshot, now_ms: i64) -> Vec<Row> {
         .filter(|j| j.queue_id.is_none())
         .map(|j| {
             let (trailing, tone) = if j.frozen {
-                (strings::FROZEN.to_string(), Tone::Danger)
+                (strings::FROZEN().to_string(), Tone::Danger)
             } else if j.flagged {
-                (strings::FLAGGED.to_string(), Tone::Warn)
+                (strings::FLAGGED().to_string(), Tone::Warn)
             } else {
                 (duration(elapsed(now_ms, j.started_ms)), Tone::Muted)
             };
             Row {
                 id: RowId::Pid(j.pid),
-                section: Some(strings::SEC_OUTSIDE),
+                section: Some(strings::SEC_OUTSIDE()),
                 title: j.kind.clone(),
                 subtitle: project_line(&j.project, j.footprint),
                 trailing,
@@ -504,20 +508,29 @@ fn recent_rows(recent: &[FinishedRun], groups: &[Vec<usize>], now_ms: i64) -> Ve
             let r = &recent[head];
             let took = duration(elapsed(r.ended_ms, r.started_ms));
             let runs = if g.len() > 1 {
-                format!("{} {}, {} {took}", g.len(), strings::TIMES, strings::LAST)
+                format!(
+                    "{} {}, {} {took}",
+                    g.len(),
+                    strings::TIMES(),
+                    strings::LAST()
+                )
             } else {
                 took
             };
             let (trailing, tone) = match exit_code(r) {
-                Some(code) if code != 0 => (format!("{} {code}", strings::FAILED), Tone::Danger),
+                Some(code) if code != 0 => (format!("{} {code}", strings::FAILED()), Tone::Danger),
                 _ => (
-                    format!("{} {}", duration(elapsed(now_ms, r.ended_ms)), strings::AGO),
+                    format!(
+                        "{} {}",
+                        duration(elapsed(now_ms, r.ended_ms)),
+                        strings::AGO()
+                    ),
                     Tone::Muted,
                 ),
             };
             Row {
                 id: RowId::Recent(head),
-                section: Some(strings::SEC_RECENT),
+                section: Some(strings::SEC_RECENT()),
                 title: r.kind.clone(),
                 subtitle: match &r.project {
                     Some(p) => format!("{p}, {runs}"),
@@ -553,7 +566,6 @@ mod tests {
             recent: Vec::new(),
             costs: Vec::new(),
             freeze_enabled: None,
-            inbox: Default::default(),
             link: Link::Connected,
         }
     }
@@ -670,8 +682,8 @@ mod tests {
 
         let empty = MachineModel::new(&snap(), 0);
         assert_eq!(empty.rows().len(), 1);
-        assert_eq!(empty.rows()[0].title, strings::OVERVIEW);
-        assert_eq!(empty.rows()[0].subtitle, strings::BREATHERD_DOWN);
+        assert_eq!(empty.rows()[0].title, strings::OVERVIEW());
+        assert_eq!(empty.rows()[0].subtitle, strings::BREATHERD_DOWN());
     }
 
     #[test]
@@ -717,7 +729,7 @@ mod tests {
             .iter()
             .find(|r| r.id == RowId::Queue(1))
             .expect("the queue row");
-        assert_eq!(row.trailing, strings::FROZEN);
+        assert_eq!(row.trailing, strings::FROZEN());
         assert_eq!(row.tone, Tone::Danger);
     }
 
@@ -761,7 +773,7 @@ mod tests {
         s.jobs = vec![frozen];
         let m = MachineModel::new(&s, 60_000);
         assert_eq!(m.live_jobs()[0].state, LiveState::Frozen);
-        assert_eq!(m.rows()[1].trailing, strings::FROZEN);
+        assert_eq!(m.rows()[1].trailing, strings::FROZEN());
         assert!(m.stalled_jobs().is_empty());
     }
 
@@ -964,7 +976,7 @@ mod tests {
         };
         assert_eq!(
             MachineModel::new(&s, 0).folder_summary(),
-            strings::BREATHERD_DOWN
+            strings::BREATHERD_DOWN()
         );
     }
 

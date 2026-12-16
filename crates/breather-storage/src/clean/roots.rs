@@ -2,7 +2,8 @@
 
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 
 pub const CONFIG_FILE: &str = ".breather/config.toml";
 
@@ -33,10 +34,7 @@ pub fn load(home: &Path) -> Roots {
         Err(e) => return invalid(&path, &e.to_string()),
     };
     match parse(&text, home) {
-        Ok(Some(roots)) => Roots {
-            roots: existing(roots),
-            problem: None,
-        },
+        Ok(Some(roots)) => accepted(&path, existing(roots), home),
         Ok(None) => defaults(home),
         Err(why) => invalid(&path, &why),
     }
@@ -44,10 +42,44 @@ pub fn load(home: &Path) -> Roots {
 
 fn defaults(home: &Path) -> Roots {
     let roots = DEFAULT_ROOTS.iter().filter_map(|r| expand(r, home).ok());
-    Roots {
-        roots: existing(roots.collect()),
-        problem: None,
+    accepted(&home.join(CONFIG_FILE), existing(roots.collect()), home)
+}
+
+/// One root that holds the home folder refuses them all: a build folder found under it
+/// could be the user's own `~/dist`.
+fn accepted(config: &Path, roots: Vec<PathBuf>, home: &Path) -> Roots {
+    match roots.iter().find(|r| holds_home(r, home)) {
+        Some(r) => invalid(
+            config,
+            &format!("root `{}` is or contains the home folder", r.display()),
+        ),
+        None => Roots {
+            roots,
+            problem: None,
+        },
     }
+}
+
+/// `dir` is `home` or an ancestor of it. Files are compared, not names: symlinks, `..`,
+/// letter case and firmlinks all reach the same folder.
+pub(super) fn holds_home(dir: &Path, home: &Path) -> bool {
+    let id = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let Ok(dir) = fs::canonicalize(dir) else {
+        return false;
+    };
+    let real = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let Some(wanted) = id(&real) else {
+        return false;
+    };
+    let parts: Vec<_> = real
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .collect();
+    (0..=parts.len()).any(|from| {
+        let mut at = dir.clone();
+        at.extend(&parts[from..]);
+        id(&at) == Some(wanted)
+    })
 }
 
 fn invalid(path: &Path, why: &str) -> Roots {
@@ -179,6 +211,37 @@ mod tests {
             assert!(
                 got.problem.is_some_and(|p| p.contains("config.toml")),
                 "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_root_that_holds_home_scans_nothing_and_says_why() {
+        let tmp = home_with(&["users/me/dev"]);
+        let base = tmp.path().canonicalize().unwrap();
+        let home = base.join("users/me");
+        std::os::unix::fs::symlink(&home, home.join("dev/back")).unwrap();
+        let above = base.join("users");
+        for bad in [
+            "/",
+            "~",
+            "~/",
+            "~/dev/..",
+            "~/dev/back",
+            above.to_str().unwrap(),
+        ] {
+            write_config(
+                &home,
+                &format!("[storage]\nroots = [\"~/dev\", \"{bad}\"]\n"),
+            );
+            let got = load(&home);
+            assert!(got.roots.is_empty(), "{bad}: {:?}", got.roots);
+            assert!(
+                got.problem
+                    .as_ref()
+                    .is_some_and(|p| p.contains("home folder")),
+                "{bad}: {:?}",
+                got.problem
             );
         }
     }

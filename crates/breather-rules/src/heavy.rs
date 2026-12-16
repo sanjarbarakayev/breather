@@ -401,6 +401,19 @@ mod tests {
             classify(&["breather", "storage", "act", "/w", "delete"]).as_deref(),
             Some("storage")
         );
+        assert_eq!(
+            classify(&[
+                "breather",
+                "storage",
+                "remove",
+                "--kind",
+                "build-output",
+                "--",
+                "/w"
+            ])
+            .as_deref(),
+            Some("storage")
+        );
         assert_eq!(rules.default_cost("storage"), 300 << 20);
         assert_eq!(classify(&["breather", "status"]), None);
         // Printing the last report is light.

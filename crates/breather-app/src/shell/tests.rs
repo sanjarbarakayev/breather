@@ -22,6 +22,7 @@ struct Stub {
     label: &'static str,
     icon: &'static str,
     pinned: bool,
+    overview: Option<&'static str>,
     order: Rc<RefCell<Vec<&'static str>>>,
     ran: Rc<Cell<u32>>,
     shown: Rc<RefCell<Vec<(&'static str, bool)>>>,
@@ -34,6 +35,7 @@ impl Stub {
             label,
             icon,
             pinned: false,
+            overview: None,
             order: Rc::new(RefCell::new(vec!["a", "b", "c"])),
             ran: Rc::new(Cell::new(0)),
             shown: Rc::new(RefCell::new(Vec::new())),
@@ -51,6 +53,7 @@ impl Module for Stub {
             badge_tone: Tone::Normal,
             status: None,
             footer: None,
+            value: None,
             pinned_bottom: self.pinned,
         }
     }
@@ -73,6 +76,10 @@ impl Module for Stub {
 
     fn detail(&self, row: &str, _: &mut Window, _: &mut App) -> AnyElement {
         Label::new(format!("{}:{row}", self.id)).into_any_element()
+    }
+
+    fn overview_key(&self) -> Option<&'static str> {
+        self.overview
     }
 
     fn shown(&self, on: bool, _: &mut App) {
@@ -275,6 +282,26 @@ fn palette_jumps_to_a_folder_and_a_row(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn palette_rows_sit_under_the_shown_folder_when_a_pinned_one_comes_first(cx: &mut TestAppContext) {
+    let mut pinned = Stub::new("pin", "Pastda", "P");
+    pinned.pinned = true;
+    let modules: Vec<Box<dyn Module>> =
+        vec![Box::new(pinned), Box::new(Stub::new("one", "First", "F"))];
+    let (_, shell) = open(cx, 1200.0, modules);
+    cx.update(|cx| {
+        let shell = shell.read(cx);
+        assert_eq!(shell.selected_folder_id(), Some("one"));
+        let rows: Vec<_> = shell
+            .palette_entries()
+            .into_iter()
+            .filter(|e| e.item.key.starts_with("row:"))
+            .map(|e| e.group)
+            .collect();
+        assert_eq!(rows, ["First"; 3]);
+    });
+}
+
+#[gpui_kit::test]
 fn empty_query_puts_the_last_run_item_first(cx: &mut TestAppContext) {
     let stub = Stub::new("one", "First", "B");
     let ran = stub.ran.clone();
@@ -348,4 +375,132 @@ fn shown_follows_folder_and_visibility(cx: &mut TestAppContext) {
     cx.update(|cx| shell.update(cx, |s, cx| s.set_visible(true, cx)));
     cx.update(|cx| shell.update(cx, |s, cx| s.set_visible(true, cx)));
     assert_eq!(*log.borrow(), [("one", true)]);
+}
+
+#[gpui_kit::test]
+fn palette_lists_every_theme_and_switches(cx: &mut TestAppContext) {
+    let (window, shell) = open(cx, 1200.0, two());
+    let labels: Vec<String> = cx.update(|cx| {
+        shell
+            .read(cx)
+            .palette_entries()
+            .into_iter()
+            .map(|e| e.item.label)
+            .filter(|l| l.starts_with("Theme: "))
+            .collect()
+    });
+    assert_eq!(labels.len(), crate::theme::themes::ALL.len());
+
+    press(cx, window, "cmd-k");
+    cx.update_window(window.into(), |_, window, cx| {
+        window.input("theme kobalt", cx)
+    })
+    .expect("window is open");
+    press(cx, window, "enter");
+    cx.update(|cx| assert_eq!(crate::theme::active::current(cx), "kobalt"));
+    cx.update(|cx| assert_eq!(shell.read(cx).selected_folder(), 0));
+}
+
+#[gpui_kit::test]
+fn a_folder_opens_on_its_overview_and_esc_comes_back(cx: &mut TestAppContext) {
+    let mut first = Stub::new("one", "First", "F");
+    first.overview = Some("a");
+    let modules: Vec<Box<dyn Module>> =
+        vec![Box::new(first), Box::new(Stub::new("two", "Second", "S"))];
+    let (window, shell) = open(cx, 1200.0, modules);
+    cx.update(|cx| assert_eq!(shell.read(cx).selected_row().as_deref(), Some("a")));
+    cx.update(|cx| assert!(shell.read(cx).overview_shown()));
+    cx.update_window(window.into(), |_, window, _| {
+        assert!(has(&texts(window), "one:a"));
+        assert!(window.try_find("shell-back").is_none());
+    })
+    .expect("window is open");
+
+    press(cx, window, "down");
+    cx.update(|cx| assert_eq!(shell.read(cx).selected_row().as_deref(), Some("b")));
+    // A row's page: its cards are not drawn.
+    cx.update(|cx| assert!(!shell.read(cx).overview_shown()));
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("shell-back").is_some());
+    })
+    .expect("window is open");
+
+    press(cx, window, "escape");
+    cx.update(|cx| assert_eq!(shell.read(cx).selected_row().as_deref(), Some("a")));
+}
+
+#[gpui_kit::test]
+fn down_from_an_overview_that_is_not_a_row_enters_the_first_row(cx: &mut TestAppContext) {
+    let mut first = Stub::new("one", "First", "F");
+    first.overview = Some("overview");
+    let (window, shell) = open(cx, 1200.0, vec![Box::new(first)]);
+    cx.update(|cx| assert!(shell.read(cx).overview_shown()));
+    press(cx, window, "up");
+    cx.update(|cx| assert!(shell.read(cx).overview_shown()));
+    press(cx, window, "down");
+    cx.update(|cx| assert_eq!(shell.read(cx).selected_row().as_deref(), Some("a")));
+}
+
+#[gpui_kit::test]
+fn arrows_on_an_overview_without_rows_do_nothing(cx: &mut TestAppContext) {
+    let mut first = Stub::new("one", "First", "F");
+    first.overview = Some("overview");
+    first.order.borrow_mut().clear();
+    let (window, shell) = open(cx, 1200.0, vec![Box::new(first)]);
+    press(cx, window, "down");
+    press(cx, window, "up");
+    cx.update(|cx| assert!(shell.read(cx).overview_shown()));
+}
+
+#[gpui_kit::test]
+fn switching_the_language_relabels_the_page(cx: &mut TestAppContext) {
+    use crate::{disk::module::DiskModule, machine::module::MachineModule, settings::Language};
+    let modules = cx.update(|cx| {
+        vec![
+            Box::new(MachineModule::disconnected(cx)) as Box<dyn Module>,
+            Box::new(DiskModule::disconnected(cx)),
+        ]
+    });
+    let (window, _shell) = open(cx, 1200.0, modules);
+    let shown = |cx: &mut TestAppContext, label: &str| {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            has(&texts(window), label)
+        })
+        .expect("window is open")
+    };
+    let (en, uz) = (
+        crate::strings::en::BREATHERD_DOWN,
+        crate::strings::uz::BREATHERD_DOWN,
+    );
+    assert!(shown(cx, en));
+
+    cx.update(|cx| crate::settings::update(cx, |s| s.language = Language::Uzbek));
+    assert!(shown(cx, uz), "no restart needed");
+    assert!(!shown(cx, en));
+
+    cx.update(|cx| crate::settings::update(cx, |s| s.language = Language::English));
+    assert!(shown(cx, en));
+}
+
+#[gpui_kit::test]
+fn the_toggle_folds_the_sidebar_to_icons_and_back(cx: &mut TestAppContext) {
+    let modules: Vec<Box<dyn Module>> = vec![
+        Box::new(Stub::new("one", "First", "F")),
+        Box::new(Stub::new("two", "Second", "S")),
+    ];
+    let (window, _shell) = open(cx, 1200.0, modules);
+    let labels_shown = |cx: &mut TestAppContext| {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            has(&texts(window), "Second")
+        })
+        .expect("window is open")
+    };
+    assert!(labels_shown(cx));
+    press(cx, window, "cmd-\\");
+    assert!(!labels_shown(cx), "the folded sidebar shows icons only");
+    press(cx, window, "cmd-\\");
+    assert!(labels_shown(cx));
 }

@@ -1,8 +1,7 @@
 use gpui_kit::*;
 
 use breather_app::{
-    bench::BenchView, disk::module::DiskModule, inbox::module::InboxModule,
-    machine::module::MachineModule, shell::Shell,
+    bench::BenchView, disk::module::DiskModule, machine::module::MachineModule, shell::Shell,
 };
 
 struct Root {
@@ -17,10 +16,9 @@ impl Render for Root {
 
 fn window_options() -> WindowOptions {
     WindowOptions {
-        titlebar: Some(TitlebarOptions {
-            title: Some("Breather".into()),
-            ..Default::default()
-        }),
+        titlebar: Some(breather_app::shell::titlebar("Breather")),
+        // The shell paints a translucent tint; the desktop shows through, blurred.
+        window_background: WindowBackgroundAppearance::Blurred,
         ..Default::default()
     }
 }
@@ -53,12 +51,16 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            breather_app::theme::active::init(cx);
+            breather_app::settings::init(cx);
+            breather_app::settings_window::init(cx);
             let float = bench && std::env::var_os("BREATHER_BENCH_FLOAT").is_some();
-            let options = if float {
+            let mut options = if float {
                 floating_options(cx)
             } else {
                 window_options()
             };
+            options.window_background = breather_app::theme::window_background(cx);
             breather_app::shell::init(cx);
             if bench {
                 gpui_kit::open_window(options, cx, |_, cx| {
@@ -68,27 +70,26 @@ fn main() {
                 .detach_and_log_err(cx);
             } else {
                 // No HOME means no socket path: Machine then only shows the disconnected banner.
-                let (inbox, machine, disk) = match breather::client::socket_path() {
-                    Ok(sock) => {
-                        let machine = MachineModule::start(sock.clone(), cx);
-                        let inbox = InboxModule::start(sock.clone(), machine.machine().clone(), cx);
-                        (inbox, machine, DiskModule::start(sock, cx))
-                    }
-                    Err(_) => {
-                        let machine = MachineModule::disconnected(cx);
-                        let inbox = InboxModule::disconnected(machine.machine().clone(), cx);
-                        (inbox, machine, DiskModule::disconnected(cx))
-                    }
+                let (machine, disk) = match breather::client::socket_path() {
+                    Ok(sock) => (
+                        MachineModule::start(sock.clone(), cx),
+                        DiskModule::start(sock, cx),
+                    ),
+                    Err(_) => (
+                        MachineModule::disconnected(cx),
+                        DiskModule::disconnected(cx),
+                    ),
                 };
                 let handle = machine.machine().clone();
                 let notifications = breather_app::notify::init(cx);
-                let modules = breather_app::registry::modules(inbox, machine, disk);
+                let modules = breather_app::registry::modules(machine, disk);
                 breather_app::menubar::init(cx);
                 let opened =
                     gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| Shell::new(modules)));
                 cx.spawn(async move |cx| match opened.await {
                     Ok((window, shell)) => {
                         cx.update(|cx| {
+                            breather_app::settings_window::apply_mode(cx);
                             breather_app::notify::install(
                                 notifications,
                                 handle.clone(),

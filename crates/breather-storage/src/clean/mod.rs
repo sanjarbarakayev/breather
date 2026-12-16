@@ -5,7 +5,10 @@
 
 mod apps;
 mod caches;
+mod entries;
+mod guard;
 mod lighten;
+mod remove;
 mod roots;
 mod scan;
 mod snapshot;
@@ -18,6 +21,16 @@ mod tests_act;
 mod tests_caches;
 #[cfg(test)]
 mod tests_dry;
+#[cfg(test)]
+mod tests_entries;
+#[cfg(test)]
+mod tests_guard;
+#[cfg(test)]
+mod tests_remove;
+#[cfg(test)]
+mod tests_unlink;
+mod touched;
+mod unlink;
 mod worktree;
 
 use std::ffi::CString;
@@ -29,7 +42,9 @@ use std::time::Duration;
 use crate::report::{Report, RunKind, Skip, StepKind, StepResult, WorktreeRow};
 use crate::sessions::{DesktopMemo, SessionRoots};
 use crate::tools::{Tool, ToolError, Tools};
+use crate::trace;
 
+pub use remove::{REMOVE_MAX, RemoveError, remove};
 pub use roots::{CONFIG_FILE, DEFAULT_ROOTS};
 pub use scan::scan;
 pub use snooze::{SNOOZE_FILE, snoozes};
@@ -39,7 +54,7 @@ pub const GIB: u64 = 1 << 30;
 /// `clean` stops once disk free is above this.
 pub const STOP_ABOVE: u64 = 40 * GIB;
 /// Build caches and DerivedData untouched this long are removed.
-pub const UNTOUCHED_MS: i64 = 14 * 86_400_000;
+pub const UNTOUCHED_MS: i64 = breather_proto::storage::STALE_DAYS * 86_400_000;
 /// What "lighten" removes, when git reports the folder as ignored.
 pub const LIGHTEN_DIRS: [&str; 5] = ["node_modules", ".next", "dist", ".turbo", "target"];
 
@@ -60,10 +75,14 @@ pub struct Env {
     pub library_caches: PathBuf,
     pub playwright_browsers: PathBuf,
     pub stremio_cache: PathBuf,
+    /// Searched one level deep for `.app` bundles, to name Library/Caches entries.
+    pub app_dirs: Vec<PathBuf>,
     pub tools: Tools,
     pub clock: Box<dyn Fn() -> i64>,
     /// Bytes free on the data volume; `None` when the reading failed.
     pub free_space: Box<dyn Fn() -> Option<u64>>,
+    /// True once the run should stop (a SIGTERM to `breather storage remove`).
+    pub stopped: Box<dyn Fn() -> bool>,
     /// Limit for one cleanup tool run (`pnpm store prune`, `docker builder prune`).
     pub step_timeout: Duration,
 }
@@ -88,9 +107,11 @@ impl Env {
             library_caches: home.join("Library/Caches"),
             playwright_browsers: home.join("Library/Caches/ms-playwright"),
             stremio_cache: home.join("Library/Application Support/stremio-server/stremio-cache"),
+            app_dirs: vec![PathBuf::from("/Applications"), home.join("Applications")],
             tools: Tools::resolve(),
             clock: Box::new(crate::facts::now_ms),
             free_space: Box::new(move || disk_free(&disk)),
+            stopped: Box::new(|| false),
             step_timeout: Duration::from_secs(20 * 60),
         }
     }
@@ -151,13 +172,14 @@ pub fn clean_after(env: &Env, scanned: &Report, dry_run: bool) -> Report {
         &["cache", "clean", "--force"],
     );
     run.tool_step(StepKind::UvCachePrune, Tool::Uv, &["cache", "prune"]);
-    worktree::remove_safe(&mut run);
-    caches::build_caches(&mut run);
-    caches::docker(&mut run);
-    caches::derived_data(&mut run);
-    apps::playwright(&mut run);
-    apps::stremio(&mut run);
-    lighten::lighten_idle(&mut run);
+    trace::time("clean.remove_safe", || worktree::remove_safe(&mut run));
+    trace::time("clean.build_caches", || caches::build_caches(&mut run));
+    trace::time("clean.docker", || caches::docker(&mut run));
+    trace::time("clean.derived_data", || caches::derived_data(&mut run));
+    trace::time("clean.playwright", || apps::playwright(&mut run));
+    trace::time("clean.stremio", || apps::stremio(&mut run));
+    trace::time("clean.lighten", || lighten::lighten_idle(&mut run));
+    trace::summary();
     Report {
         kind: if dry_run {
             RunKind::DryRun
@@ -195,6 +217,7 @@ impl Run<'_> {
             detail: String::new(),
             skipped: Some(skip),
             paths: Vec::new(),
+            entry: None,
         });
     }
 
@@ -233,6 +256,7 @@ impl Run<'_> {
             detail,
             skipped,
             paths: Vec::new(),
+            entry: None,
         });
     }
 }

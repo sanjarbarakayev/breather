@@ -1,6 +1,7 @@
 //! The one storage run breatherd may have: started by the trigger or `StorageRun`, reaped from the
 //! minute loop.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::{Mutex, MutexGuard};
@@ -8,13 +9,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use breather_proto::storage::Report;
+use breather_proto::storage::{CategoryKind, REMOVE_MAX, Report, RunOrigin};
 use breather_proto::{StorageVerb, Zone};
 
 use super::now::Current;
 use super::{
     LAST_CLEAN_SETTING, LAST_DAILY_SETTING, LocalTime, StorageTrigger, auto_enabled, local_time,
-    reviewed, spawn_run,
+    remove_kind_arg, reviewed, spawn_run,
 };
 use crate::store::Store;
 
@@ -28,6 +29,9 @@ pub struct Storage {
 
 /// Between SIGTERM and SIGKILL when a run past its timeout is stopped.
 const KILL_AFTER: Duration = Duration::from_secs(10);
+
+/// A bulk removal picks by age, so the report it was picked from must be this new.
+const BULK_REPORT_MAX_AGE_MS: i64 = 24 * 3_600_000;
 
 #[derive(Default)]
 struct Inner {
@@ -110,7 +114,8 @@ impl Storage {
         let Some(verb) = inner.trigger.due(now_ms, local, free_bytes, zone) else {
             return Ok(None);
         };
-        if let Err(e) = self.start(&mut inner, bin_dir, store, now_ms, local, &verb) {
+        let run = (now_ms, local, RunOrigin::Auto);
+        if let Err(e) = self.start(&mut inner, bin_dir, store, run, &verb) {
             inner.trigger.spawn_failed(now_ms);
             return Err(e);
         }
@@ -142,17 +147,17 @@ impl Storage {
         let Some(bin_dir) = &self.bin_dir else {
             return Err("storage runs are off in this daemon".into());
         };
-        if let StorageVerb::Act { path, .. } = verb
-            && !Path::new(path).is_absolute()
-        {
-            return Err(format!("not an absolute path: {path}"));
+        check_verb(verb)?;
+        if let StorageVerb::Remove { kind, paths, bulk } = verb {
+            offered(store, *kind, paths, bulk.then_some(now_ms))?;
         }
         let mut inner = self.lock();
         reap(&mut inner);
         if inner.busy(now_ms) {
             return Err("a storage run is already queued or running".into());
         }
-        self.start(&mut inner, bin_dir, store, now_ms, local_time(now_ms), verb)
+        let run = (now_ms, local_time(now_ms), RunOrigin::Manual);
+        self.start(&mut inner, bin_dir, store, run, verb)
             .map_err(|e| format!("{e:#}"))
     }
 
@@ -175,13 +180,16 @@ impl Storage {
     }
 
     /// `StorageWrite`: the run's report frees the slot, unless breatherd still holds its live child
-    /// (the report comes before `breather run` exits); reaping frees it then.
-    pub fn wrote(&self, report: &Report) {
+    /// (the report comes before `breather run` exits); reaping frees it then. Returns who started
+    /// the run, for the stored history.
+    pub fn wrote(&self, report: &Report) -> RunOrigin {
         let mut inner = self.lock();
+        let origin = inner.trigger.origin_of(report);
         reap(&mut inner);
         if inner.child.is_none() && !inner.stopping {
             inner.trigger.finished(report);
         }
+        origin
     }
 
     fn start(
@@ -189,13 +197,13 @@ impl Storage {
         inner: &mut Inner,
         bin_dir: &Path,
         store: &Store,
-        now_ms: i64,
-        local: LocalTime,
+        (now_ms, local, origin): (i64, LocalTime, RunOrigin),
         verb: &StorageVerb,
     ) -> Result<()> {
         let child = spawn_run(bin_dir, verb, &self.log)?;
         inner.child = Some(child);
         inner.trigger.started(now_ms, local, verb);
+        inner.trigger.running_origin = origin;
         // The run is started either way; a lost mark only shortens the spacing after a restart.
         let marks = [
             (LAST_CLEAN_SETTING, inner.trigger.last_clean_ms),
@@ -209,6 +217,67 @@ impl Storage {
             }
         }
         Ok(())
+    }
+}
+
+/// Refused before anything is spawned; `breather storage` re-checks every path itself.
+fn check_verb(verb: &StorageVerb) -> Result<(), String> {
+    let absolute = |p: &String| {
+        if Path::new(p).is_absolute() {
+            Ok(())
+        } else {
+            Err(format!("not an absolute path: {p}"))
+        }
+    };
+    match verb {
+        StorageVerb::Act { path, .. } => absolute(path),
+        StorageVerb::Remove { kind, paths, bulk } => {
+            if remove_kind_arg(*kind).is_none() {
+                return Err(format!("{kind:?} entries cannot be removed"));
+            }
+            if paths.is_empty() || paths.len() > REMOVE_MAX {
+                return Err(format!(
+                    "{} paths; a removal takes 1 to {REMOVE_MAX}",
+                    paths.len()
+                ));
+            }
+            if !bulk && paths.len() > 1 {
+                return Err("more than one path needs --bulk".into());
+            }
+            paths.iter().try_for_each(absolute)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Only what the app was shown as removable: entries of the current report's `kind`.
+/// `breather storage remove` still checks each path again before it deletes anything.
+fn offered(
+    store: &Store,
+    kind: CategoryKind,
+    paths: &[String],
+    bulk_at_ms: Option<i64>,
+) -> Result<(), String> {
+    let report = store
+        .newest_full_report()
+        .map_err(|e| format!("reading the storage report failed: {e:#}"))?
+        .ok_or("no storage report lists these paths; scan first")?;
+    if bulk_at_ms.is_some_and(|now| now - report.finished_ms > BULK_REPORT_MAX_AGE_MS) {
+        return Err("the last scan is over 24 hours old; scan again".into());
+    }
+    let removable: HashSet<&str> = report
+        .categories
+        .iter()
+        .filter(|c| c.kind == kind)
+        .flat_map(|c| &c.entries)
+        .filter(|e| e.removable)
+        .map(|e| e.path.as_str())
+        .collect();
+    match paths.iter().find(|p| !removable.contains(p.as_str())) {
+        Some(p) => Err(format!(
+            "not a removable {kind:?} entry of the last scan: {p}"
+        )),
+        None => Ok(()),
     }
 }
 
@@ -308,6 +377,34 @@ mod tests {
         }
     }
 
+    fn rig_with_offered(paths: &[&str]) -> Rig {
+        use breather_proto::storage::{Category, CategoryEntry};
+        let r = rig("sleep 1");
+        let mut scan = report(RunKind::Scan, now_ms() - 10);
+        scan.categories = vec![Category {
+            kind: CategoryKind::LibraryCaches,
+            label: None,
+            size_estimate: None,
+            skipped: None,
+            entries: paths
+                .iter()
+                .map(|p| CategoryEntry {
+                    path: (*p).into(),
+                    label: (*p).into(),
+                    size: None,
+                    touched_ms: None,
+                    removable: true,
+                    blocked: None,
+                })
+                .collect(),
+            entries_more: 0,
+        }];
+        r.store
+            .insert_storage_report(&scan, RunOrigin::Auto)
+            .unwrap();
+        r
+    }
+
     fn alive(pid: i32) -> bool {
         // SAFETY: signal 0 only checks that the pid exists.
         unsafe { libc::kill(pid, 0) == 0 }
@@ -384,6 +481,140 @@ mod tests {
         r.storage
             .request(&r.store, now + 2 * HOUR + 2, &StorageVerb::Scan)
             .unwrap();
+    }
+
+    #[test]
+    fn current_names_the_spawned_child_until_it_exits() {
+        let r = rig("sleep 1");
+        assert_eq!(r.storage.current(now_ms()), None);
+        let now = now_ms();
+        let verb = StorageVerb::Act {
+            path: "/w".into(),
+            action: breather_proto::storage::Action::Lighten,
+        };
+        r.storage.request(&r.store, now, &verb).unwrap();
+        let cur = r.storage.current(now + 1).expect("a run");
+        assert_eq!(cur.verb, verb);
+        assert_eq!(cur.since_ms, now);
+        assert!(cur.pid.is_some_and(alive), "{cur:?}");
+        assert!(eventually(|| r.storage.current(now_ms()).is_none()));
+    }
+
+    #[test]
+    fn remove_requests_are_checked_before_spawning() {
+        use breather_proto::storage::{Category, CategoryEntry};
+        let r = rig("sleep 1");
+        let remove = |kind, paths: Vec<String>| StorageVerb::Remove {
+            kind,
+            paths,
+            bulk: true,
+        };
+        let caches = CategoryKind::LibraryCaches;
+        let entry = |path: &str, removable| CategoryEntry {
+            path: path.into(),
+            label: path.into(),
+            size: None,
+            touched_ms: None,
+            removable,
+            blocked: None,
+        };
+        // Nothing is offered before a scan.
+        let early = remove(caches, vec!["/c/a".into()]);
+        assert!(r.storage.request(&r.store, now_ms(), &early).is_err());
+        let mut scan = report(RunKind::Scan, now_ms() - 10);
+        scan.categories = vec![Category {
+            kind: caches,
+            label: None,
+            size_estimate: None,
+            skipped: None,
+            entries: vec![entry("/c/a", true), entry("/c/busy", false)],
+            entries_more: 0,
+        }];
+        r.store
+            .insert_storage_report(&scan, RunOrigin::Auto)
+            .unwrap();
+        for bad in [
+            remove(caches, vec![]),
+            remove(caches, vec!["/c/a".into(); REMOVE_MAX + 1]),
+            remove(caches, vec!["/c/a".into(), "relative".into()]),
+            remove(CategoryKind::PnpmStore, vec!["/p".into()]),
+            // Not offered: unlisted, listed but not removable, or under another kind.
+            remove(caches, vec!["/c/a".into(), "/Users/me/Documents".into()]),
+            remove(caches, vec!["/c/busy".into()]),
+            remove(CategoryKind::DerivedData, vec!["/c/a".into()]),
+        ] {
+            assert!(
+                r.storage.request(&r.store, now_ms(), &bad).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(r.storage.current(now_ms()), None);
+
+        let ok = remove(caches, vec!["/c/a".into(); REMOVE_MAX]);
+        let now = now_ms();
+        r.storage.request(&r.store, now, &ok).unwrap();
+        assert_eq!(r.storage.current(now + 1).map(|c| c.verb), Some(ok));
+        assert!(eventually(|| r.storage.current(now_ms()).is_none()));
+    }
+
+    #[test]
+    fn a_non_bulk_removal_of_several_paths_is_refused() {
+        let r = rig_with_offered(&["/c/a", "/c/b"]);
+        let verb = StorageVerb::Remove {
+            kind: CategoryKind::LibraryCaches,
+            paths: vec!["/c/a".into(), "/c/b".into()],
+            bulk: false,
+        };
+        let err = r.storage.request(&r.store, now_ms(), &verb).unwrap_err();
+        assert!(err.contains("--bulk"), "{err}");
+        assert_eq!(r.storage.current(now_ms()), None);
+    }
+
+    #[test]
+    fn a_single_non_bulk_path_is_still_removed() {
+        let r = rig_with_offered(&["/c/a", "/c/b"]);
+        let verb = StorageVerb::Remove {
+            kind: CategoryKind::LibraryCaches,
+            paths: vec!["/c/a".into()],
+            bulk: false,
+        };
+        r.storage.request(&r.store, now_ms(), &verb).unwrap();
+    }
+
+    #[test]
+    fn a_bulk_removal_needs_a_recent_report() {
+        use breather_proto::storage::{Category, CategoryEntry};
+        let r = rig("sleep 1");
+        let now = now_ms();
+        let caches = CategoryKind::LibraryCaches;
+        let mut scan = report(RunKind::Scan, now - 25 * HOUR);
+        scan.categories = vec![Category {
+            kind: caches,
+            label: None,
+            size_estimate: None,
+            skipped: None,
+            entries: vec![CategoryEntry {
+                path: "/c/a".into(),
+                label: "a".into(),
+                size: None,
+                touched_ms: None,
+                removable: true,
+                blocked: None,
+            }],
+            entries_more: 0,
+        }];
+        r.store
+            .insert_storage_report(&scan, RunOrigin::Auto)
+            .unwrap();
+        let remove = |bulk| StorageVerb::Remove {
+            kind: caches,
+            paths: vec!["/c/a".into()],
+            bulk,
+        };
+        let err = r.storage.request(&r.store, now, &remove(true)).unwrap_err();
+        assert!(err.contains("scan again"), "{err}");
+        assert_eq!(r.storage.current(now), None);
+        r.storage.request(&r.store, now, &remove(false)).unwrap();
     }
 
     fn spawned(r: &Rig) -> bool {
@@ -463,20 +694,33 @@ mod tests {
     }
 
     #[test]
-    fn current_names_the_spawned_child_until_it_exits() {
-        let r = rig("sleep 1");
-        assert_eq!(r.storage.current(now_ms()), None);
+    fn a_report_carries_the_origin_of_the_run_that_wrote_it() {
+        let r = rig("sleep 2");
+        set_auto(&r.store, true).unwrap();
+        crate::storage::set_reviewed(&r.store, true).unwrap();
         let now = now_ms();
-        let verb = StorageVerb::Act {
-            path: "/w".into(),
-            action: breather_proto::storage::Action::Lighten,
-        };
-        r.storage.request(&r.store, now, &verb).unwrap();
-        let cur = r.storage.current(now + 1).expect("a run");
-        assert_eq!(cur.verb, verb);
-        assert_eq!(cur.since_ms, now);
-        assert!(cur.pid.is_some_and(alive), "{cur:?}");
-        assert!(eventually(|| r.storage.current(now_ms()).is_none()));
+        assert!(matches!(
+            r.storage.tick(&r.store, now, 1 << 30, Zone::Green),
+            Ok(Some(StorageVerb::Clean))
+        ));
+        assert_eq!(
+            r.storage.wrote(&report(RunKind::Clean, now + 1)),
+            RunOrigin::Auto
+        );
+        // A report no run of breatherd's matches came from `breather storage` by hand.
+        assert_eq!(
+            r.storage.wrote(&report(RunKind::Scan, now + 2)),
+            RunOrigin::Manual
+        );
+        assert!(eventually(|| r
+            .storage
+            .request(&r.store, now_ms(), &StorageVerb::Scan)
+            .is_ok()));
+        let later = now_ms();
+        assert_eq!(
+            r.storage.wrote(&report(RunKind::Scan, later + 1)),
+            RunOrigin::Manual
+        );
     }
 
     #[test]

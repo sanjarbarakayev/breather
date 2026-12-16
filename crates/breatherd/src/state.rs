@@ -5,7 +5,6 @@ use breather_rules::HeavyRules;
 
 use crate::admission::MemoryNow;
 use crate::freeze::Frozen;
-use crate::inbox::Inbox;
 use crate::notices::Notices;
 use crate::queue::Queue;
 use crate::ring::Ring;
@@ -38,7 +37,6 @@ pub struct State {
     pub freezes_in_flight: usize,
     /// One-way: set when shutdown begins; from then on nothing is frozen and freezing stays off.
     pub shutting_down: bool,
-    pub inbox: Inbox,
 }
 
 impl State {
@@ -57,7 +55,6 @@ impl State {
             released: HashSet::new(),
             freezes_in_flight: 0,
             shutting_down: false,
-            inbox: Inbox::default(),
         }
     }
 

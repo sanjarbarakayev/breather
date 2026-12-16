@@ -1,8 +1,8 @@
 //! Report rows built from facts; the wire types live in `breather-proto`.
 
 pub use breather_proto::storage::{
-    Action, Category, CategoryKind, Outcome, Report, RunKind, Skip, StepKind, StepResult,
-    WorktreeRow,
+    Action, Category, CategoryEntry, CategoryKind, Outcome, Report, RunKind, Skip, StepKind,
+    StepResult, WorktreeRow,
 };
 
 use crate::facts::Facts;

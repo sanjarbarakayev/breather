@@ -17,8 +17,9 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use super::model::Space;
 
 pub const POLL_EVERY: Duration = Duration::from_secs(60);
-/// While a storage run is queued or running, its place and state change by the second.
-pub const BUSY_POLL_EVERY: Duration = Duration::from_secs(5);
+/// While a storage run is queued or running, its place and state change by the second, as
+/// the Mac page polls its jobs.
+pub const BUSY_POLL_EVERY: Duration = Duration::from_secs(1);
 const RETRY_EVERY: Duration = Duration::from_secs(10);
 
 /// How often the worker asks breatherd; shorter in tests.

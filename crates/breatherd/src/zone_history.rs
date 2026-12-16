@@ -63,30 +63,74 @@ fn ranked(tally: BTreeMap<ZoneReason, u32>) -> Vec<ReasonMinutes> {
     out
 }
 
-/// Each row is one minute of its zone; a minute counts only the reasons that name its own zone.
-pub fn days(
-    rows: &[MinuteRow],
-    n_days: u32,
+/// First millisecond of each local day `first..=today + 1`, found by bisecting `day_of` (monotonic) in `lo..hi`.
+pub fn day_starts(
+    first: i64,
     today: i64,
+    lo: i64,
+    hi: i64,
     day_of: &dyn Fn(i64) -> i64,
-) -> Vec<ZoneDay> {
-    let first = today - i64::from(n_days) + 1;
-    let mut tallies: BTreeMap<i64, DayTally> = BTreeMap::new();
-    for row in rows {
-        let day = day_of(row.ts_ms);
-        if day < first || day > today {
-            continue;
+) -> Vec<i64> {
+    (first..=today + 1)
+        .map(|day| {
+            let (mut a, mut b) = (lo, hi);
+            while a < b {
+                let mid = a + (b - a) / 2;
+                if day_of(mid) >= day {
+                    b = mid;
+                } else {
+                    a = mid + 1;
+                }
+            }
+            a
+        })
+        .collect()
+}
+
+/// The local day of `ts_ms` from `day_starts` output, without a local-time call.
+pub fn day_in(starts: &[i64], first: i64, ts_ms: i64) -> i64 {
+    first - 1 + starts.partition_point(|s| *s <= ts_ms) as i64
+}
+
+/// Folds minute rows into per-day tallies one at a time, so callers can stream rows from the store.
+pub struct ZoneTally<'a> {
+    first: i64,
+    today: i64,
+    day_of: &'a dyn Fn(i64) -> i64,
+    tallies: BTreeMap<i64, DayTally>,
+}
+
+impl<'a> ZoneTally<'a> {
+    pub fn new(n_days: u32, today: i64, day_of: &'a dyn Fn(i64) -> i64) -> Self {
+        Self {
+            first: today - i64::from(n_days) + 1,
+            today,
+            day_of,
+            tallies: BTreeMap::new(),
         }
-        let t = tallies.entry(day).or_default();
+    }
+
+    /// Each row is one minute of its zone; a minute counts only the reasons that name its own zone.
+    pub fn push(&mut self, row: &MinuteRow) {
+        let day = (self.day_of)(row.ts_ms);
+        if day < self.first || day > self.today {
+            return;
+        }
+        let t = self.tallies.entry(day).or_default();
         t.minutes[row.zone as usize] += 1;
         if row.zone == Zone::Green {
-            continue;
+            return;
         }
-        let Some(reasons) = &row.reasons else {
+        let recorded = |r: &&ZoneReason| **r != ZoneReason::Unknown;
+        let has_reason = row
+            .reasons
+            .as_ref()
+            .is_some_and(|rs| rs.iter().any(|r| recorded(&r)));
+        if !has_reason {
             t.unrecorded += 1;
-            continue;
-        };
-        for r in reasons {
+            return;
+        }
+        for r in row.reasons.iter().flatten() {
             let yellow_reason = *r == ZoneReason::AvailableYellow;
             match (row.zone, yellow_reason) {
                 (Zone::Red, false) => *t.red.entry(*r).or_default() += 1,
@@ -95,18 +139,32 @@ pub fn days(
             }
         }
     }
-    tallies
-        .into_iter()
-        .map(|(day, t)| ZoneDay {
-            day: civil_date(day),
-            green_min: t.minutes[Zone::Green as usize],
-            yellow_min: t.minutes[Zone::Yellow as usize],
-            red_min: t.minutes[Zone::Red as usize],
-            red_reasons: ranked(t.red),
-            yellow_reasons: ranked(t.yellow),
-            unrecorded_min: t.unrecorded,
-        })
-        .collect()
+
+    pub fn finish(self) -> Vec<ZoneDay> {
+        self.tallies
+            .into_iter()
+            .map(|(day, t)| ZoneDay {
+                day: civil_date(day),
+                green_min: t.minutes[Zone::Green as usize],
+                yellow_min: t.minutes[Zone::Yellow as usize],
+                red_min: t.minutes[Zone::Red as usize],
+                red_reasons: ranked(t.red),
+                yellow_reasons: ranked(t.yellow),
+                unrecorded_min: t.unrecorded,
+            })
+            .collect()
+    }
+}
+
+pub fn days(
+    rows: &[MinuteRow],
+    n_days: u32,
+    today: i64,
+    day_of: &dyn Fn(i64) -> i64,
+) -> Vec<ZoneDay> {
+    let mut tally = ZoneTally::new(n_days, today, day_of);
+    rows.iter().for_each(|r| tally.push(r));
+    tally.finish()
 }
 
 #[cfg(test)]
@@ -225,6 +283,49 @@ mod tests {
         assert_eq!((d.green_min, d.red_min), (1, 1));
         assert_eq!(d.unrecorded_min, 1);
         assert!(d.red_reasons.is_empty());
+    }
+
+    #[test]
+    fn empty_or_unknown_reasons_count_as_unrecorded() {
+        let rows = [
+            row(0, Zone::Red, Some(vec![])),
+            row(60_000, Zone::Yellow, Some(vec![Unknown])),
+            row(120_000, Zone::Red, Some(vec![Swapins])),
+        ];
+        let d = &days(&rows, 7, 0, &day_of)[0];
+        assert_eq!((d.yellow_min, d.red_min), (1, 2));
+        assert_eq!(d.unrecorded_min, 2);
+        assert_eq!(d.red_reasons.len(), 1);
+        assert!(d.yellow_reasons.is_empty());
+    }
+
+    #[test]
+    fn day_lookup_by_boundaries_matches_the_local_day() {
+        // A 25-hour day, as on a clock change.
+        let odd = |ts: i64| {
+            if ts < 3 * DAY + 3_600_000 {
+                ts.div_euclid(DAY)
+            } else {
+                (ts - 3_600_000).div_euclid(DAY)
+            }
+        };
+        let starts = day_starts(1, 6, -DAY, 10 * DAY, &odd);
+        assert_eq!(starts.len(), 7);
+        for ts in (0..8 * DAY).step_by(1_800_000) {
+            assert_eq!(day_in(&starts, 1, ts), odd(ts), "{ts}");
+        }
+    }
+
+    #[test]
+    fn streamed_tally_matches_the_slice_version() {
+        let rows = [
+            row(0, Zone::Red, Some(vec![Swapins])),
+            row(60_000, Zone::Green, None),
+            row(2 * DAY, Zone::Yellow, Some(vec![AvailableYellow])),
+        ];
+        let mut t = ZoneTally::new(7, 2, &day_of);
+        rows.iter().for_each(|r| t.push(r));
+        assert_eq!(t.finish(), days(&rows, 7, 2, &day_of));
     }
 
     #[test]

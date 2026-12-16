@@ -1,8 +1,0 @@
-{
-  "session_id": "2b4bf5ce-6cc7-463d-a154-0b0f1c9a24ac",
-  "transcript_path": "/Users/dev/.claude/projects/-Users-dev-dev-breather/2b4bf5ce-6cc7-463d-a154-0b0f1c9a24ac.jsonl",
-  "cwd": "/Users/dev/dev/breather",
-  "permission_mode": "default",
-  "hook_event_name": "SessionEnd",
-  "reason": "prompt_input_exit"
-}

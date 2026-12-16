@@ -37,7 +37,6 @@ fn leftover_frozen_resumed_on_start() {
         db: dir.path().join("breatherd.db"),
         heavy: dir.path().join("heavy.toml"),
         sessions: dir.path().join("sessions"),
-        desktop_sessions: dir.path().join("desktop"),
     };
     {
         let store = Store::open(&paths.db).unwrap();
@@ -240,7 +239,6 @@ fn freezing_setting_survives_a_restart() {
         db: d.join("breatherd.db"),
         heavy: d.join("heavy.toml"),
         sessions: d.join("sessions"),
-        desktop_sessions: d.join("desktop"),
     };
     Store::open(&dir.path().join("breatherd.db"))
         .unwrap()

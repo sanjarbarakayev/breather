@@ -350,6 +350,7 @@ mod tests {
         // `breather run` printed its line into the watched file just after the event.
         assert!(!w.tick(20 * MIN + 4_000, &a, &mut st));
         assert!(st.queue.entry(id).unwrap().stalled.is_some());
+        assert!(!w.tick(20 * MIN + 12_000, &a, &mut st));
         a.get_mut(&id).unwrap().out_bytes = Some(300);
         assert!(w.tick(20 * MIN + 20_000, &a, &mut st));
         assert_eq!(st.queue.entry(id).unwrap().stalled, None);
@@ -361,7 +362,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_stream_line_first_seen_after_a_late_scan_is_not_activity() {
+        let (mut st, id) = running(0);
+        let mut w = StallWatch::new(Limits::REAL);
+        drive(&mut w, &mut st, id, 0, 20 * MIN + STEP);
+        let mut a = quiet(id);
+        a.get_mut(&id).unwrap().out_bytes = Some(180);
+        // The Mac slept 25 s, under GAP_MS: the line is seen only past the echo window.
+        assert!(!w.tick(20 * MIN + 27_000, &a, &mut st));
+        assert!(st.queue.entry(id).unwrap().stalled.is_some());
+        a.get_mut(&id).unwrap().out_bytes = Some(300);
+        assert!(w.tick(20 * MIN + 29_000, &a, &mut st));
+        assert_eq!(st.queue.entry(id).unwrap().stalled, None);
+    }
+
     fn resume(w: &mut StallWatch, st: &mut State, id: u64, at: i64) {
+        assert!(!w.tick(at - STEP, &quiet(id), st));
         let mut a = quiet(id);
         a.get_mut(&id).unwrap().out_bytes = Some(300);
         assert!(w.tick(at, &a, st));

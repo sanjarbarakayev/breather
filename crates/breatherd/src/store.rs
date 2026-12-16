@@ -10,12 +10,10 @@ use serde::{Serialize, de::DeserializeOwned};
 use crate::costs::{p50, p90};
 use crate::redact::redact_argv;
 
-mod inbox;
 mod migrate;
 mod reports;
 mod samples;
 
-pub use inbox::{InboxWriter, apply_persist};
 pub use reports::LOG_MAX;
 
 const DAY_MS: i64 = 86_400_000;
@@ -606,51 +604,5 @@ mod tests {
         assert_eq!(store.frozen().unwrap().len(), 2);
         store.clear_frozen(&[(10, 100), (99, 1)]).unwrap();
         assert_eq!(store.frozen().unwrap(), vec![row(11, 100)]);
-    }
-
-    fn session(id: &str) -> crate::inbox::Session {
-        let ev = breather_proto::inbox::InboxEvent {
-            event: breather_proto::inbox::HookEvent::Stop,
-            session_id: id.into(),
-            cwd: "/w/app".into(),
-            agent_id: None,
-            notification_type: None,
-            tool_name: None,
-            pid: Some(42),
-            parent_pid: None,
-            keys: vec![],
-        };
-        crate::inbox::Session::new(&ev, 7)
-    }
-
-    #[test]
-    fn inbox_sessions_round_trip_and_skip_bad_json() {
-        let (_dir, store) = open();
-        let mut a = session("a");
-        store.save_inbox_session(&a).unwrap();
-        store.save_inbox_session(&session("b")).unwrap();
-        a.title = Some("Fix login".into());
-        a.pid_started_ms = Some(99);
-        store.save_inbox_session(&a).unwrap();
-        store
-            .conn()
-            .unwrap()
-            .execute(
-                "INSERT INTO inbox_sessions (session_id, json) VALUES ('bad', '{not json')",
-                [],
-            )
-            .unwrap();
-        let mut got = store.inbox_sessions().unwrap();
-        got.sort_by(|x, y| x.id.cmp(&y.id));
-        assert_eq!(got, vec![a, session("b")]);
-        store.delete_inbox_session("b").unwrap();
-        store.delete_inbox_session("missing").unwrap();
-        let ids: Vec<String> = store
-            .inbox_sessions()
-            .unwrap()
-            .into_iter()
-            .map(|s| s.id)
-            .collect();
-        assert_eq!(ids, vec!["a"]);
     }
 }

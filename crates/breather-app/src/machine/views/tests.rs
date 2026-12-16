@@ -113,7 +113,6 @@ impl Rig {
                         running: s.running.clone(),
                         waiting: s.waiting.clone(),
                     },
-                    inbox: Default::default(),
                 },
                 Request::Samples { .. } => Response::Samples(Vec::new()),
                 Request::Jobs => Response::Jobs {
@@ -305,9 +304,9 @@ fn stalled_job_page_shows_reason_and_quiet_time(cx: &mut TestAppContext) {
         ..Scenario::default()
     });
     let app = select(cx, &rig, "row-q:7", "q:7");
-    assert!(app.shows(cx, strings::D_STALL_REASON));
+    assert!(app.shows(cx, strings::D_STALL_REASON()));
     assert!(app.shows(cx, "docker pull node:24"));
-    assert!(app.shows(cx, strings::D_STALL_QUIET));
+    assert!(app.shows(cx, strings::D_STALL_QUIET()));
     assert!(app.has_id(cx, "stop"));
 }
 
@@ -320,7 +319,7 @@ fn stop_running_asks_then_sends(cx: &mut TestAppContext) {
     });
     let app = select(cx, &rig, "row-q:7", "q:7");
     app.click(cx, "stop");
-    assert!(app.shows(cx, strings::CONFIRM_STOP));
+    assert!(app.shows(cx, strings::CONFIRM_STOP()));
     rig.run(cx, 500);
     assert_eq!(rig.count(|r| matches!(r, Request::Stop { .. })), 0);
 
@@ -341,7 +340,7 @@ fn stop_running_asks_then_sends(cx: &mut TestAppContext) {
             target: breather_proto::JobRef::Queue(7)
         }]
     );
-    assert!(!app.shows(cx, strings::CONFIRM_STOP));
+    assert!(!app.shows(cx, strings::CONFIRM_STOP()));
     assert!(app.shows(cx, "stopped"));
 }
 
@@ -356,7 +355,7 @@ fn stop_waiting_sends_at_once(cx: &mut TestAppContext) {
     rig.wait(cx, |_| {
         rig.count(|r| matches!(r, Request::Stop { .. })) == 1
     });
-    assert!(!app.shows(cx, strings::CONFIRM_STOP));
+    assert!(!app.shows(cx, strings::CONFIRM_STOP()));
     assert_eq!(
         rig.count(|r| *r
             == Request::Stop {
@@ -391,7 +390,7 @@ fn freeze_on_asks_freeze_off_does_not(cx: &mut TestAppContext) {
     rig.run(cx, 500);
 
     app.click(cx, "freeze");
-    assert!(app.shows(cx, strings::CONFIRM_FREEZE));
+    assert!(app.shows(cx, strings::CONFIRM_FREEZE()));
     rig.run(cx, 500);
     assert_eq!(rig.count(freeze_asks), 0);
     app.click(cx, "confirm-yes");
@@ -404,14 +403,14 @@ fn freeze_on_asks_freeze_off_does_not(cx: &mut TestAppContext) {
     });
     rig.run(cx, 500);
     // The reply to a Freeze carries no text; the toast names the new state.
-    assert!(app.shows(cx, strings::FREEZE_ON));
+    assert!(app.shows(cx, strings::FREEZE_ON()));
 
     rig.wait(cx, |_| {
         let on = rig.scenario.lock().map(|s| s.freeze).unwrap_or(false);
         on && app.machine.state().snapshot().freeze_enabled == Some(true)
     });
     app.click(cx, "freeze");
-    assert!(!app.shows(cx, strings::CONFIRM_FREEZE));
+    assert!(!app.shows(cx, strings::CONFIRM_FREEZE()));
     rig.wait(cx, |_| {
         rig.count(|r| {
             *r == Request::Freeze {
@@ -420,7 +419,7 @@ fn freeze_on_asks_freeze_off_does_not(cx: &mut TestAppContext) {
         }) == 1
     });
     rig.run(cx, 500);
-    assert!(app.shows(cx, strings::FREEZE_OFF));
+    assert!(app.shows(cx, strings::FREEZE_OFF()));
 }
 
 #[gpui_kit::test]
@@ -440,6 +439,7 @@ fn stop_on_gone_job_shows_error_toast(cx: &mut TestAppContext) {
         rows_before.iter().map(|r| &r.id).collect::<Vec<_>>(),
         rows_after.iter().map(|r| &r.id).collect::<Vec<_>>()
     );
+    app.click(cx, "shell-back");
     assert!(app.has_id(cx, "row-q:9"));
 }
 
@@ -559,7 +559,6 @@ fn a_dead_worker_shows_disconnected_not_stale_live_data(cx: &mut TestAppContext)
         recent: Vec::new(),
         costs: Vec::new(),
         freeze_enabled: Some(false),
-        inbox: Default::default(),
         link: Link::Connected,
     };
     event_tx
@@ -599,7 +598,6 @@ fn a_snapshot_reaches_the_state_without_copies(cx: &mut TestAppContext) {
         recent: Vec::new(),
         costs: Vec::new(),
         freeze_enabled: Some(false),
-        inbox: Default::default(),
         link: Link::Connected,
     };
     let samples = live.samples.clone();
@@ -655,7 +653,8 @@ fn recent_selection_follows_its_run_when_a_new_one_arrives(cx: &mut TestAppConte
     if let Ok(mut s) = rig.scenario.lock() {
         s.recent.insert(0, finished("vitest", NOW - 1_000));
     }
-    rig.wait(cx, |cx| app.has_id(cx, "row-r:1"));
+    // The page follows its run to the new key; rows are only listed on the overview.
+    rig.wait(cx, |cx| app.selected(cx).as_deref() == Some("r:1"));
     rig.run(cx, 100);
     assert_eq!(app.selected(cx).as_deref(), Some("r:1"));
     assert!(app.shows(cx, "tsc"));
@@ -672,11 +671,11 @@ fn stop_on_frozen_job_asks_and_resume_acts_at_once(cx: &mut TestAppContext) {
     });
     let app = select(cx, &rig, "row-q:7", "q:7");
     app.click(cx, "stop");
-    assert!(app.shows(cx, strings::CONFIRM_STOP));
+    assert!(app.shows(cx, strings::CONFIRM_STOP()));
     rig.run(cx, 500);
     assert_eq!(rig.count(|r| matches!(r, Request::Stop { .. })), 0);
     app.click(cx, "confirm-no");
-    assert!(!app.shows(cx, strings::CONFIRM_STOP));
+    assert!(!app.shows(cx, strings::CONFIRM_STOP()));
 
     app.click(cx, "resume");
     rig.wait(cx, |_| {
@@ -771,7 +770,7 @@ fn palette_stop_on_running_job_opens_its_page_and_asks(cx: &mut TestAppContext) 
     ready(cx, &rig, &app);
     app.palette(cx, "stop build 7");
     assert_eq!(app.selected(cx).as_deref(), Some("q:7"));
-    assert!(app.shows(cx, strings::CONFIRM_STOP));
+    assert!(app.shows(cx, strings::CONFIRM_STOP()));
     rig.run(cx, 500);
     assert_eq!(rig.count(|r| matches!(r, Request::Stop { .. })), 0);
 
@@ -796,7 +795,7 @@ fn palette_stop_waiting_and_allow_act_at_once(cx: &mut TestAppContext) {
             }
         }) == 1
     });
-    assert!(!app.shows(cx, strings::CONFIRM_STOP));
+    assert!(!app.shows(cx, strings::CONFIRM_STOP()));
 }
 
 #[gpui_kit::test]
@@ -806,7 +805,7 @@ fn palette_freeze_asks_to_turn_on_and_acts_at_once_to_turn_off(cx: &mut TestAppC
     ready(cx, &rig, &app);
     app.palette(cx, "freeze");
     assert_eq!(app.selected(cx).as_deref(), Some("overview"));
-    assert!(app.shows(cx, strings::CONFIRM_FREEZE));
+    assert!(app.shows(cx, strings::CONFIRM_FREEZE()));
     rig.run(cx, 500);
     assert_eq!(
         rig.count(|r| matches!(r, Request::Freeze { enabled: Some(_) })),
@@ -818,7 +817,7 @@ fn palette_freeze_asks_to_turn_on_and_acts_at_once_to_turn_off(cx: &mut TestAppC
     });
 
     app.palette(cx, "freeze");
-    assert!(!app.shows(cx, strings::CONFIRM_FREEZE));
+    assert!(!app.shows(cx, strings::CONFIRM_FREEZE()));
     rig.wait(cx, |_| {
         rig.count(|r| {
             *r == Request::Freeze {
@@ -899,7 +898,7 @@ fn stop_asks_when_the_job_started_after_the_palette_opened(cx: &mut TestAppConte
     app.click(cx, "row-q:8");
     cx.update(|cx| (stop.run)(cx));
     cx.run_until_parked();
-    assert!(app.shows(cx, strings::CONFIRM_STOP));
+    assert!(app.shows(cx, strings::CONFIRM_STOP()));
     rig.run(cx, 500);
     assert_eq!(rig.count(|r| matches!(r, Request::Stop { .. })), 0);
 }
@@ -914,9 +913,9 @@ fn freeze_hint_counts_frozen_jobs(cx: &mut TestAppContext) {
         ..Scenario::default()
     });
     let app = open(cx, &rig);
-    let hint = format!("{}, 1 {}", strings::FREEZE_HINT, strings::FROZEN_COUNT);
+    let hint = format!("{}, 1 {}", strings::FREEZE_HINT(), strings::FROZEN_COUNT());
     rig.wait(cx, |cx| app.shows(cx, &hint));
-    assert!(app.shows(cx, strings::FREEZE));
+    assert!(app.shows(cx, strings::FREEZE()));
 }
 
 #[gpui_kit::test]
@@ -951,7 +950,6 @@ fn hour() -> crate::machine::source::Snapshot {
         recent: Vec::new(),
         costs: Vec::new(),
         freeze_enabled: None,
-        inbox: Default::default(),
         link: crate::machine::source::Link::Connected,
     }
 }
@@ -989,10 +987,10 @@ fn swapin_chart_has_red_rule_at_ten_mb_s(cx: &mut TestAppContext) {
             .iter()
             .find(|ch| ch.id == "chart-swapin")
             .expect("a swap-in chart");
-        assert_eq!(swapin.title, strings::CHART_SWAPIN);
+        assert_eq!(swapin.title, strings::CHART_SWAPIN());
         let rules: Vec<f32> = swapin.rules.iter().map(|r| r.value).collect();
         assert_eq!(rules, [10.0]);
-        assert_eq!(swapin.rules[0].label, strings::RULE_RED);
+        assert_eq!(swapin.rules[0].label, strings::RULE_RED());
         let detail = swapin.rules[0].detail.as_ref().map(|d| d.to_string());
         assert_eq!(detail.as_deref(), Some("10 MB/s"));
         assert_eq!(swapin.frame.hi, 20.0);
@@ -1009,23 +1007,26 @@ fn zone_line_names_the_reason() {
     red.zone = Zone::Red;
     red.zone_reasons = vec![ZoneReason::Swapins, ZoneReason::AvailableRed];
     let note = super::zone_note(&red);
-    assert!(note.starts_with(strings::REASON_SWAPINS), "{note}");
-    assert!(note.contains(strings::ZONE_NOTE_RED), "{note}");
-    assert!(!note.contains(strings::REASON_AVAILABLE_RED), "{note}");
-    assert!(!note.contains(strings::PRESSURE), "{note}");
+    assert!(note.starts_with(strings::REASON_SWAPINS()), "{note}");
+    assert!(note.contains(strings::ZONE_NOTE_RED()), "{note}");
+    assert!(!note.contains(strings::REASON_AVAILABLE_RED()), "{note}");
+    assert!(!note.contains(strings::PRESSURE()), "{note}");
 
     let mut yellow = sample(NOW);
     yellow.zone = Zone::Yellow;
     yellow.zone_reasons = vec![ZoneReason::AvailableYellow];
     let note = super::zone_note(&yellow);
-    assert!(note.starts_with(strings::REASON_AVAILABLE_YELLOW), "{note}");
-    assert!(!note.contains(strings::PRESSURE), "{note}");
+    assert!(
+        note.starts_with(strings::REASON_AVAILABLE_YELLOW()),
+        "{note}"
+    );
+    assert!(!note.contains(strings::PRESSURE()), "{note}");
 
     let green = sample(NOW);
     let note = super::zone_note(&green);
     assert_eq!(
         note,
-        format!("{} {}", strings::PRESSURE, strings::PRESSURE_NORMAL)
+        format!("{} {}", strings::PRESSURE(), strings::PRESSURE_NORMAL())
     );
 }
 
@@ -1036,10 +1037,10 @@ fn zone_line_skips_reasons_it_cannot_name() {
     red.zone = Zone::Red;
     red.zone_reasons = vec![ZoneReason::Unknown, ZoneReason::Swapins];
     let note = super::zone_note(&red);
-    assert!(note.starts_with(strings::REASON_SWAPINS), "{note}");
+    assert!(note.starts_with(strings::REASON_SWAPINS()), "{note}");
 
     red.zone_reasons = vec![ZoneReason::Unknown];
-    assert_eq!(super::zone_note(&red), strings::ZONE_NOTE_RED);
+    assert_eq!(super::zone_note(&red), strings::ZONE_NOTE_RED());
 }
 
 #[test]
@@ -1047,7 +1048,7 @@ fn swapin_header_leads_with_the_current_rate() {
     let mut s = sample(NOW);
     s.swap_used = 3 << 29;
     s.swapin_rate = Some(640.0);
-    let tail = format!("MB/s, {} 1.5 GB", strings::IN_SWAP);
+    let tail = format!("MB/s, {} 1.5 GB", strings::IN_SWAP());
     assert_eq!(super::swapin_header(&s), ("10.0".to_string(), tail.clone()));
     s.swapin_rate = None;
     assert_eq!(super::swapin_header(&s), ("\u{2013}".to_string(), tail));
@@ -1057,6 +1058,44 @@ fn swapin_header_leads_with_the_current_rate() {
 fn memory_header_leads_with_available() {
     let mut s = sample(NOW);
     s.mem_available = 5 << 30;
-    let tail = format!("GB {} / 16 GB", strings::FREE);
+    let tail = format!("GB {} / 16 GB", strings::FREE());
     assert_eq!(super::memory_header(&s), ("5.0".to_string(), tail));
+}
+
+#[gpui_kit::test]
+fn the_job_cards_keep_their_places_when_empty(cx: &mut TestAppContext) {
+    let rig = Rig::new(Scenario::default());
+    let app = open(cx, &rig);
+    // The cards come with the first sample; the freeze switch shows before it.
+    rig.wait(cx, |cx| app.shows(cx, strings::SEC_QUEUE()));
+    // Each card stays on the page, saying it has nothing, rather than vanishing.
+    for title in [
+        strings::SEC_ATTENTION(),
+        strings::SEC_QUEUE(),
+        strings::SEC_RECENT(),
+    ] {
+        assert!(app.shows(cx, title), "{title} card is missing");
+    }
+    // The default scenario has no jobs, so every card says so.
+    for empty in [
+        strings::ATTENTION_EMPTY(),
+        strings::QUEUE_EMPTY(),
+        strings::RECENT_EMPTY(),
+    ] {
+        assert!(app.shows(cx, empty), "{empty} is missing");
+    }
+}
+
+#[test]
+fn the_hero_band_spans_the_history_there_is() {
+    // A fresh start fills the field: the span is the drawn points' own, edge to edge.
+    let runs = vec![
+        vec![(1_000, 1.0), (31_000, 2.0)],
+        vec![(61_000, 2.0), (91_000, 3.0)],
+    ];
+    assert_eq!(super::band_span(&runs), Some((1_000, 91_000)));
+    // Past the hour breatherd keeps, the band shows the last hour.
+    let long = vec![vec![(0, 1.0), (5_000_000, 1.0)]];
+    assert_eq!(super::band_span(&long), Some((1_400_000, 5_000_000)));
+    assert_eq!(super::band_span(&[]), None);
 }

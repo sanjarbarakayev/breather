@@ -133,8 +133,16 @@ fn work_reasons(f: &Facts) -> Vec<Reason> {
 /// Newest of the last commit, the newest file and any tied session's activity.
 /// `None` when none is known; the caller then treats the worktree as recent.
 pub fn last_active_ms(f: &Facts) -> Option<i64> {
-    let sessions = f.sessions.iter().filter_map(|s| s.last_activity_ms);
-    [f.last_commit_ms, f.newest_mtime_ms]
+    newest_ms(f.last_commit_ms, f.newest_mtime_ms, &f.sessions)
+}
+
+pub(crate) fn newest_ms(
+    commit_ms: Option<i64>,
+    mtime_ms: Option<i64>,
+    sessions: &[SessionRef],
+) -> Option<i64> {
+    let sessions = sessions.iter().filter_map(|s| s.last_activity_ms);
+    [commit_ms, mtime_ms]
         .into_iter()
         .flatten()
         .chain(sessions)

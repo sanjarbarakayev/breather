@@ -3,7 +3,7 @@
 use anyhow::Result;
 use rusqlite::{Connection, Transaction};
 
-pub(super) const SCHEMA_VERSION: i64 = 6;
+pub(super) const SCHEMA_VERSION: i64 = 8;
 
 const SAMPLE_COLUMNS: &str = "ts_ms INTEGER PRIMARY KEY, mem_total INTEGER NOT NULL, \
     mem_used INTEGER NOT NULL, mem_available INTEGER NOT NULL, mem_compressed INTEGER NOT NULL, \
@@ -33,8 +33,29 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
     if version < 6 {
         migrate_v6(&tx)?;
     }
+    if version < 7 {
+        migrate_v7(&tx)?;
+    }
+    if version < 8 {
+        migrate_v8(&tx)?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
+    Ok(())
+}
+
+/// The removed session list and its settings: their rows would never be read again.
+fn migrate_v8(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS inbox_sessions;
+         DELETE FROM settings WHERE key IN ('inbox_record', 'inbox_hidden_repos');",
+    )?;
+    Ok(())
+}
+
+/// Who started a storage run; NULL on older rows, read as automatic.
+fn migrate_v7(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch("ALTER TABLE storage_reports ADD COLUMN origin TEXT;")?;
     Ok(())
 }
 
@@ -210,7 +231,53 @@ pub(super) mod tests {
         assert_eq!(user_version(&store), SCHEMA_VERSION);
         assert_eq!(store.recent_runs(10).unwrap().len(), 1);
         assert_eq!(store.setting("k").unwrap().as_deref(), Some("v"));
-        assert!(store.inbox_sessions().unwrap().is_empty());
+        assert!(!has_table(&store, "inbox_sessions"));
+    }
+
+    pub(in crate::store) fn has_table(store: &Store, table: &str) -> bool {
+        store
+            .conn()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+            > 0
+    }
+
+    #[test]
+    fn migrates_v7_db_dropping_the_session_list_and_its_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("breatherd.db");
+        phase1_db(&path);
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            let tx = conn.transaction().unwrap();
+            migrate_v2(&tx).unwrap();
+            migrate_v3(&tx).unwrap();
+            migrate_v4(&tx).unwrap();
+            migrate_v5(&tx).unwrap();
+            migrate_v6(&tx).unwrap();
+            migrate_v7(&tx).unwrap();
+            tx.pragma_update(None, "user_version", 7).unwrap();
+            tx.execute_batch(
+                "INSERT INTO inbox_sessions (session_id, json) VALUES ('s', '{}');
+                 INSERT INTO settings (key, value) VALUES ('inbox_record', 'on');
+                 INSERT INTO settings (key, value) VALUES ('inbox_hidden_repos', '[\"o/r\"]');
+                 INSERT INTO settings (key, value) VALUES ('k', 'v');",
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(user_version(&store), SCHEMA_VERSION);
+        assert!(!has_table(&store, "inbox_sessions"));
+        assert_eq!(store.setting("inbox_record").unwrap(), None);
+        assert_eq!(store.setting("inbox_hidden_repos").unwrap(), None);
+        assert_eq!(store.setting("k").unwrap().as_deref(), Some("v"));
+        assert_eq!(store.recent_runs(10).unwrap().len(), 1);
     }
 
     fn columns(store: &Store, table: &str) -> Vec<String> {
@@ -248,7 +315,7 @@ pub(super) mod tests {
             tx.commit().unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&store), 6);
+        assert_eq!(user_version(&store), SCHEMA_VERSION);
         for table in ["samples_10s", "samples_1m"] {
             assert!(columns(&store, table).contains(&"swapin_avg".to_owned()));
             let (rate, avg): (f64, Option<f64>) = store
@@ -264,6 +331,36 @@ pub(super) mod tests {
         }
         assert_eq!(store.recent_runs(10).unwrap().len(), 1);
         assert_eq!(store.setting("k").unwrap().as_deref(), Some("v"));
+    }
+
+    #[test]
+    fn migrates_v6_db_adding_the_run_origin_and_keeping_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("breatherd.db");
+        phase1_db(&path);
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            let tx = conn.transaction().unwrap();
+            for step in [migrate_v2, migrate_v3, migrate_v4, migrate_v5, migrate_v6] {
+                step(&tx).unwrap();
+            }
+            tx.pragma_update(None, "user_version", 6).unwrap();
+            tx.execute(
+                "INSERT INTO storage_reports (started_ms, finished_ms, json) VALUES (1, 2, ?1)",
+                [
+                    r#"{"kind":"Clean","started_ms":1,"finished_ms":2,"free_before":null,
+                    "free_after":null,"steps":[],"worktrees":[],"categories":[],"log":[]}"#,
+                ],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(user_version(&store), SCHEMA_VERSION);
+        assert!(columns(&store, "storage_reports").contains(&"origin".to_owned()));
+        let log = store.storage_log(5).unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].origin, breather_proto::storage::RunOrigin::Auto);
     }
 
     #[test]

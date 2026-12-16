@@ -9,7 +9,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,10 +27,12 @@ pub enum Tool {
     Tar,
     Uv,
     Pgrep,
+    /// Reads app bundle ids from Info.plist.
+    Plutil,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 11] = [
+    pub const ALL: [Tool; 12] = [
         Tool::Git,
         Tool::Pnpm,
         Tool::Npm,
@@ -41,6 +44,7 @@ impl Tool {
         Tool::Tar,
         Tool::Uv,
         Tool::Pgrep,
+        Tool::Plutil,
     ];
 
     pub fn name(self) -> &'static str {
@@ -56,8 +60,23 @@ impl Tool {
             Tool::Tar => "tar",
             Tool::Uv => "uv",
             Tool::Pgrep => "pgrep",
+            Tool::Plutil => "plutil",
         }
     }
+}
+
+/// Set from a signal handler: running and later tools are killed and fail at once.
+/// Tools run in their own process group, so a signal to the caller's group misses them.
+static CANCEL: AtomicBool = AtomicBool::new(false);
+const CANCEL_POLL: Duration = Duration::from_millis(250);
+
+/// Async-signal-safe: one atomic store.
+pub fn cancel() {
+    CANCEL.store(true, Ordering::SeqCst);
+}
+
+pub fn cancelled() -> bool {
+    CANCEL.load(Ordering::SeqCst)
 }
 
 /// Search order; `~` is the user's home.
@@ -88,6 +107,7 @@ pub struct Tools {
     pub tar: Option<PathBuf>,
     pub uv: Option<PathBuf>,
     pub pgrep: Option<PathBuf>,
+    pub plutil: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -140,6 +160,7 @@ impl Tools {
             tar: find(Tool::Tar),
             uv: find(Tool::Uv),
             pgrep: find(Tool::Pgrep),
+            plutil: find(Tool::Plutil),
         }
     }
 
@@ -156,6 +177,7 @@ impl Tools {
             Tool::Tar => self.tar.as_deref(),
             Tool::Uv => self.uv.as_deref(),
             Tool::Pgrep => self.pgrep.as_deref(),
+            Tool::Plutil => self.plutil.as_deref(),
         }
     }
 
@@ -204,6 +226,25 @@ impl Tools {
         S: AsRef<OsStr>,
     {
         let path = self.path(tool).ok_or(ToolError::Missing(tool))?;
+        let args: Vec<std::ffi::OsString> =
+            args.into_iter().map(|a| a.as_ref().to_owned()).collect();
+        let started = Instant::now();
+        let result = self.spawn_wait(tool, path, &args, cwd, timeout, input);
+        if crate::trace::enabled() {
+            crate::trace::add(&trace_label(tool, &args), started.elapsed());
+        }
+        result
+    }
+
+    fn spawn_wait(
+        &self,
+        tool: Tool,
+        path: &Path,
+        args: &[std::ffi::OsString],
+        cwd: Option<&Path>,
+        timeout: Duration,
+        input: Option<Vec<u8>>,
+    ) -> Result<Output, ToolError> {
         let mut cmd = Command::new(path);
         let stdin = if input.is_some() {
             Stdio::piped()
@@ -215,6 +256,10 @@ impl Tools {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
+        if tool == Tool::Lsof {
+            // The same escaping under launchd (no locale) and in a shell: `ProcessCwds::parse` decodes it.
+            cmd.env("LC_ALL", "C");
+        }
         if tool == Tool::Git {
             // Read-only git calls must not take index.lock from a session working in the tree.
             cmd.env("GIT_OPTIONAL_LOCKS", "0");
@@ -255,24 +300,62 @@ impl Tools {
         let stderr = drain(child.stderr.take());
         let pgid = child.id();
 
+        // A blocking wait on its own thread: under background QoS macOS coalesces
+        // short sleeps to ~100 ms, so polling made every tool run cost that much.
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = done_tx.send(child.wait());
+        });
         let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() >= deadline => {
+            // The wait returns as soon as the child ends; the slices only let `cancel` in.
+            let left = deadline.saturating_duration_since(Instant::now());
+            match done_rx.recv_timeout(left.min(CANCEL_POLL)) {
+                Err(RecvTimeoutError::Timeout) if cancelled() => {
                     kill_group(pgid);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(ToolError::Timeout(tool));
+                    let _ = done_rx.recv();
+                    let why = io::Error::new(io::ErrorKind::Interrupted, "cancelled");
+                    return Err(ToolError::Spawn(tool, why));
                 }
-                Ok(None) => thread::sleep(Duration::from_millis(5)),
-                Err(e) => {
-                    kill_group(pgid);
-                    let _ = child.wait();
-                    return Err(ToolError::Spawn(tool, e));
-                }
+                Err(RecvTimeoutError::Timeout) if left > CANCEL_POLL => continue,
+                other => break other,
+            }
+        };
+        let status = match status {
+            Ok(Ok(status)) => status,
+            Ok(Err(e)) => {
+                kill_group(pgid);
+                return Err(ToolError::Spawn(tool, e));
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                kill_group(pgid);
+                // The waiter reaps the killed child.
+                let _ = done_rx.recv();
+                return Err(ToolError::Timeout(tool));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                kill_group(pgid);
+                return Err(ToolError::Spawn(tool, io::Error::other("wait thread lost")));
             }
         };
         collect(tool, status, stdout, stderr, deadline, pgid)
+    }
+}
+
+/// `tool.git.status`: the tool and its first word that is not an option or an option's value.
+fn trace_label(tool: Tool, args: &[std::ffi::OsString]) -> String {
+    let mut words = args.iter().map(|a| a.to_string_lossy());
+    let mut sub = None;
+    while let Some(w) = words.next() {
+        if w == "-c" || w == "-C" {
+            words.next();
+        } else if !w.starts_with('-') {
+            sub = Some(w.into_owned());
+            break;
+        }
+    }
+    match sub {
+        Some(s) if tool == Tool::Git => format!("tool.git.{s}"),
+        _ => format!("tool.{}", tool.name()),
     }
 }
 
@@ -461,6 +544,27 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out.stdout, b"hi\n");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quick_tool_stays_quick_at_background_priority() {
+        // Background QoS stretches a 5 ms sleep to ~100 ms; a run must not wait on one.
+        let took = thread::spawn(|| {
+            // SAFETY: changes only this thread's scheduling class.
+            unsafe { libc::setpriority(libc::PRIO_DARWIN_THREAD, 0, libc::PRIO_DARWIN_BG) };
+            let tools = with("/usr/bin/true");
+            let start = Instant::now();
+            for _ in 0..10 {
+                tools
+                    .run(Tool::Git, [] as [&str; 0], None, Duration::from_secs(5))
+                    .unwrap();
+            }
+            start.elapsed()
+        })
+        .join()
+        .unwrap();
+        assert!(took < Duration::from_millis(500), "10 runs took {took:?}");
     }
 
     #[test]

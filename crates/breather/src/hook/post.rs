@@ -6,10 +6,6 @@ use serde_json::{Map, Value};
 use super::{Env, Event, output};
 
 pub(super) fn post(event: Event, input: &Value, env: &Env) -> Option<Value> {
-    // Only Bash calls hold reservations; other tools leave the notices for the next Bash call.
-    if input.get("tool_name").and_then(Value::as_str) != Some("Bash") {
-        return None;
-    }
     let tool_use_id = input
         .get("tool_use_id")
         .and_then(Value::as_str)

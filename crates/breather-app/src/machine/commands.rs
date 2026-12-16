@@ -28,8 +28,8 @@ pub fn commands(machine: &Machine) -> Vec<Command> {
                 JobAction::Stop { target, .. } => {
                     let id = row.id.clone();
                     out.push(Command {
-                        label: format!("{} {} {tag}", strings::STOP, info.kind),
-                        alias: format!("{} {} {plain}", strings::ALIAS_STOP, info.kind),
+                        label: format!("{} {} {tag}", strings::STOP(), info.kind),
+                        alias: format!("{} {} {plain}", strings::ALIAS_STOP(), info.kind),
                         // The page is always shown: the job may need the question by run time.
                         row: Some(page.clone()),
                         run: Box::new(move |cx| {
@@ -39,8 +39,8 @@ pub fn commands(machine: &Machine) -> Vec<Command> {
                     });
                 }
                 JobAction::Allow(id) => out.push(Command {
-                    label: format!("{} {} {tag}", strings::ALLOW, info.kind),
-                    alias: format!("{} {} {plain}", strings::ALIAS_ALLOW, info.kind),
+                    label: format!("{} {} {tag}", strings::ALLOW(), info.kind),
+                    alias: format!("{} {} {plain}", strings::ALIAS_ALLOW(), info.kind),
                     row: None,
                     run: Box::new(move |cx| m.allow(id, cx)),
                 }),
@@ -51,14 +51,14 @@ pub fn commands(machine: &Machine) -> Vec<Command> {
     let m = machine.clone();
     match state.snapshot().freeze_enabled {
         Some(true) => out.push(Command {
-            label: strings::FREEZE_CMD_OFF.to_string(),
-            alias: strings::ALIAS_FREEZE.to_string(),
+            label: strings::FREEZE_CMD_OFF().to_string(),
+            alias: strings::ALIAS_FREEZE().to_string(),
             row: None,
             run: Box::new(move |cx| m.set_freeze(false, cx)),
         }),
         Some(false) => out.push(Command {
-            label: strings::FREEZE_CMD_ON.to_string(),
-            alias: strings::ALIAS_FREEZE.to_string(),
+            label: strings::FREEZE_CMD_ON().to_string(),
+            alias: strings::ALIAS_FREEZE().to_string(),
             row: Some(key(&RowId::Overview)),
             run: Box::new(move |cx| m.set_freeze(true, cx)),
         }),

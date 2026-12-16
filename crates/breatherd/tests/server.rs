@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use breather_proto::storage::{Action, Report, RunKind};
+use breather_proto::storage::{Action, Report, RunKind, RunOrigin};
 use breather_proto::{
     FinishedRun, Job, Origin, Pressure, ReasonMinutes, Request, Response, Sample, StorageVerb,
     Zone, ZoneReason, read_frame, write_frame,
@@ -80,7 +80,6 @@ fn sock_in(dir: &tempfile::TempDir) -> PathBuf {
         db: dir.path().join("breatherd.db"),
         heavy: dir.path().join("heavy.toml"),
         sessions: dir.path().join("sessions"),
-        desktop_sessions: dir.path().join("desktop"),
     }
     .sock
 }
@@ -263,7 +262,8 @@ fn storage_log_newest_first_and_clamped() {
     let dir = tempfile::tempdir().unwrap();
     let sock = start_with(&dir, false, |s| {
         for i in 1..=60 {
-            s.insert_storage_report(&report(i)).unwrap();
+            s.insert_storage_report(&report(i), RunOrigin::Auto)
+                .unwrap();
         }
     });
     let log = |limit| match ask(&sock, &Request::StorageLog { limit }) {

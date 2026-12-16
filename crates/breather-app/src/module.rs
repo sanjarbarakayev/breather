@@ -33,6 +33,9 @@ pub struct FolderEntry {
     /// A status dot on the icon, for a folder whose state matters at a glance.
     pub status: Option<Tone>,
     pub footer: Option<String>,
+    /// A short figure on the right of the folder name, such as `13.4 GB`; it replaces the
+    /// plain count badge.
+    pub value: Option<String>,
     pub pinned_bottom: bool,
 }
 
@@ -79,6 +82,12 @@ pub trait Module {
     /// The row to move the selection to after the module's data changed, when the
     /// selected row is now listed under another key. Consumed once per change.
     fn follow_row(&self, _selected: &str) -> Option<String> {
+        None
+    }
+
+    /// The row that is the folder's overview page, shown when nothing else is selected.
+    /// Its rows appear there as cards; other pages get a link back to it.
+    fn overview_key(&self) -> Option<&'static str> {
         None
     }
 }

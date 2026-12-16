@@ -1,0 +1,110 @@
+//! Pastel: soft pastel fields with dark ink.
+//! Colours with alpha (`tint`, `glass`, `glass_line`) are 0xRRGGBBAA; the rest 0xRRGGBB.
+
+use crate::theme::def::{FieldDef, Fields, Set, ThemeDef};
+
+pub const THEME: ThemeDef = ThemeDef {
+    id: "pastel",
+    name: crate::strings::uz::THEME_PASTEL,
+    name_en: crate::strings::en::THEME_PASTEL,
+    dark: Set {
+        bg: 0x121816,
+        pane: 0x151c1a,
+        rail: 0x101614,
+        line: 0x26302d,
+        ink: 0xeef3f1,
+        muted: 0x9db0aa,
+        faint: 0x667a74,
+        grid: 0x1e2725,
+        axis: 0x2a3532,
+        sel: 0x23302c,
+        tip_bg: 0x1a2220,
+        tint: 0x141a19bd,
+        glass: 0xffffff10,
+        glass_line: 0xffffff16,
+        card: 0x18201e,
+        accent: 0x9ee6cf,
+        on_accent: 0x082a20,
+        series: [0x9ee6cf, 0xffc9a8],
+        good: 0xa9dd7e,
+        warning: 0xffd27a,
+        critical: 0xff8f8f,
+        fields: Fields {
+            good: FieldDef {
+                from: 0xd4efbf,
+                to: 0xd4efbf,
+                ink: 0x1d3a10,
+            },
+            warning: FieldDef {
+                from: 0xffe2a8,
+                to: 0xffe2a8,
+                ink: 0x4a3300,
+            },
+            critical: FieldDef {
+                from: 0xffd0cc,
+                to: 0xffd0cc,
+                ink: 0x5a1410,
+            },
+            accent: FieldDef {
+                from: 0xc9efe4,
+                to: 0xc9efe4,
+                ink: 0x0d3b30,
+            },
+            muted: FieldDef {
+                from: 0x1e2725,
+                to: 0x1e2725,
+                ink: 0xeef3f1,
+            },
+        },
+    },
+    light: Set {
+        bg: 0xf6f9f8,
+        pane: 0xf0f5f3,
+        rail: 0xeaf1ee,
+        line: 0xdde7e3,
+        ink: 0x13201c,
+        muted: 0x5a6b66,
+        faint: 0x7f918b,
+        grid: 0xe6eeeb,
+        axis: 0xd2deda,
+        sel: 0xe0ece8,
+        tip_bg: 0xffffff,
+        tint: 0xf6f9f8c7,
+        glass: 0xffffffa0,
+        glass_line: 0x0000000f,
+        card: 0xffffff,
+        accent: 0x187a63,
+        on_accent: 0xffffff,
+        series: [0x187a63, 0xd0773f],
+        good: 0x4f8a2a,
+        warning: 0x8f6500,
+        critical: 0xc23c3c,
+        fields: Fields {
+            good: FieldDef {
+                from: 0xd4efbf,
+                to: 0xd4efbf,
+                ink: 0x1d3a10,
+            },
+            warning: FieldDef {
+                from: 0xffe2a8,
+                to: 0xffe2a8,
+                ink: 0x4a3300,
+            },
+            critical: FieldDef {
+                from: 0xffd0cc,
+                to: 0xffd0cc,
+                ink: 0x5a1410,
+            },
+            accent: FieldDef {
+                from: 0xc9efe4,
+                to: 0xc9efe4,
+                ink: 0x0d3b30,
+            },
+            muted: FieldDef {
+                from: 0xeaf1ee,
+                to: 0xeaf1ee,
+                ink: 0x13201c,
+            },
+        },
+    },
+};

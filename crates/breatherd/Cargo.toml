@@ -13,7 +13,6 @@ publish.workspace = true
 [dependencies]
 anyhow = "1"
 breather-proto = { path = "../breather-proto" }
-breather-storage = { path = "../breather-storage" }
 breather-rules = { path = "../breather-rules" }
 serde = { version = "1", features = [ "derive" ] }
 toml = "0.8"

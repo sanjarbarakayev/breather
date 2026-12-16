@@ -55,7 +55,8 @@ struct Sample {
 pub struct Detector {
     started_ms: i64,
     limits: Limits,
-    seen_first: bool,
+    /// When the previous reading was taken; None before the first.
+    prev_ms: Option<i64>,
     procs: HashMap<(i32, i64), (u64, u64)>,
     cpu_total: u64,
     disk_total: u64,
@@ -78,7 +79,7 @@ impl Detector {
         Detector {
             started_ms,
             limits,
-            seen_first: false,
+            prev_ms: None,
             procs: HashMap::new(),
             cpu_total: 0,
             disk_total: 0,
@@ -100,7 +101,7 @@ impl Detector {
         self.stalled
     }
 
-    /// Output changes seen up to `until_ms` move the baseline without counting as activity.
+    /// Output changes that may have happened up to `until_ms` move the baseline without counting as activity.
     pub fn absorb_output_until(&mut self, until_ms: i64) {
         self.absorb_until = until_ms;
     }
@@ -115,7 +116,7 @@ impl Detector {
         self.absorb_procs(now_ms, a);
         self.absorb_output(now_ms, a.out_bytes);
         self.absorb_vm(a.vm_written);
-        self.seen_first = true;
+        self.prev_ms = Some(now_ms);
         self.record(now_ms);
 
         if self.stalled.is_some() {
@@ -159,7 +160,7 @@ impl Detector {
                     self.cpu_total += p.cpu_ns.saturating_sub(cpu);
                     self.disk_total += p.disk_written.saturating_sub(disk);
                 }
-                None if self.seen_first => self.new_proc_at = Some(now_ms),
+                None if self.prev_ms.is_some() => self.new_proc_at = Some(now_ms),
                 None => {}
             }
             live.insert(key, (p.cpu_ns, p.disk_written));
@@ -169,8 +170,12 @@ impl Detector {
     }
 
     fn absorb_output(&mut self, now_ms: i64, out: Option<u64>) {
-        let changed = self.seen_first && self.out_last != out;
-        if changed && now_ms > self.absorb_until {
+        // The change happened after the previous reading: one taken inside the window means it may be the echo,
+        // however late a stalled scanner sees it.
+        if let Some(prev) = self.prev_ms
+            && self.out_last != out
+            && prev >= self.absorb_until
+        {
             self.last_out_change = now_ms;
         }
         self.out_last = out;
@@ -442,13 +447,42 @@ mod tests {
         };
         assert_eq!(r.d.observe(t, &grown, None), None);
         assert!(r.d.stalled_since().is_some());
-        // Growth after the absorb window is real activity.
+        assert_eq!(r.d.observe(t + 10_000, &grown, None), None);
+        // Growth after a reading past the absorb window is real activity.
         let later = Activity {
             out_bytes: Some(1_200),
             ..silent(t)
         };
         assert_eq!(
             r.d.observe(t + 20_000, &later, None),
+            Some(Transition::Resumed)
+        );
+    }
+
+    #[test]
+    fn own_stall_line_seen_only_by_a_late_scan_does_not_resume_the_job() {
+        let mut r = Run::new(None);
+        let feed = |t: i64| Activity {
+            out_bytes: Some(1_000),
+            ..silent(t)
+        };
+        r.until(20 * MIN, feed);
+        let stalled_at = r.now - STEP;
+        r.d.absorb_output_until(stalled_at + 10_000);
+        // A 25 s maintenance sleep: the line written right after the event is first seen past the window.
+        let late = stalled_at + 27_000;
+        let grown = Activity {
+            out_bytes: Some(1_090),
+            ..silent(late)
+        };
+        assert_eq!(r.d.observe(late, &grown, None), None);
+        assert!(r.d.stalled_since().is_some());
+        let more = Activity {
+            out_bytes: Some(1_200),
+            ..silent(late)
+        };
+        assert_eq!(
+            r.d.observe(late + STEP, &more, None),
             Some(Transition::Resumed)
         );
     }

@@ -1,16 +1,13 @@
-//! The three-pane shell: folders, rows, detail. Knows nothing about what a module shows.
+//! The shell: folders and the selected page. A folder opens on its overview, where its rows
+//! show as cards. Knows nothing about what a module shows.
 
+pub mod cards;
 mod detail;
 mod folders;
-mod list;
 #[cfg(test)]
 mod tests;
 
-use gpui_kit::{
-    component::{Theme, resizable::*},
-    prelude::*,
-    *,
-};
+use gpui_kit::{prelude::*, *};
 
 use crate::module::{FolderEntry, ListRow, Module};
 use crate::palette::{self, Entry, Palette, PaletteItem, Target};
@@ -31,15 +28,32 @@ pub struct SelectFolder(pub usize);
 #[action(namespace = breather_shell, no_json)]
 pub struct SelectRow(pub String);
 
-actions!(breather_shell, [NextRow, PrevRow, Dismiss, OpenPalette]);
+actions!(
+    breather_shell,
+    [NextRow, PrevRow, Dismiss, OpenPalette, ToggleSidebar]
+);
 
 /// Registers the shell's key bindings; call once at startup.
+/// The strip along the window's top that moves the window: the title bar is transparent and
+/// the traffic lights sit inside the folder panel, so nothing else drags it.
+const DRAG_H: f32 = 30.0;
+
+/// A transparent title bar with the traffic lights inside the folder panel's top corner.
+pub fn titlebar(title: &'static str) -> TitlebarOptions {
+    TitlebarOptions {
+        title: Some(title.into()),
+        appears_transparent: true,
+        traffic_light_position: Some(point(px(22.0), px(22.0))),
+    }
+}
+
 pub fn init(cx: &mut App) {
     let mut bindings = vec![
         KeyBinding::new("down", NextRow, Some(CONTEXT)),
         KeyBinding::new("up", PrevRow, Some(CONTEXT)),
         KeyBinding::new("escape", Dismiss, Some(CONTEXT)),
         KeyBinding::new("cmd-k", OpenPalette, Some(CONTEXT)),
+        KeyBinding::new("cmd-\\", ToggleSidebar, Some(CONTEXT)),
     ];
     for (ix, keys) in FOLDER_KEYS.into_iter().enumerate() {
         bindings.push(KeyBinding::new(keys, SelectFolder(ix), Some(CONTEXT)));
@@ -108,14 +122,37 @@ impl Shell {
         self.folders().get(self.folder).map(|(_, f)| f.id)
     }
 
-    /// The selected row key, or the first row when the remembered key is gone.
+    fn overview_key(&self) -> Option<&'static str> {
+        self.current_module().and_then(|m| m.overview_key())
+    }
+
+    /// The selected row key; when the remembered key is gone, the overview page, else the
+    /// first row.
     pub fn selected_row(&self) -> Option<String> {
         let rows = self.current_rows();
+        let overview = self.overview_key();
         self.row
-            .as_ref()
-            .filter(|k| rows.iter().any(|r| &r.key == *k))
-            .or_else(|| rows.first().map(|r| &r.key))
-            .cloned()
+            .clone()
+            .filter(|k| Some(k.as_str()) == overview || rows.iter().any(|r| &r.key == k))
+            .or_else(|| overview.map(str::to_string))
+            .or_else(|| rows.first().map(|r| r.key.clone()))
+    }
+
+    /// Whether the folder's overview page, where its rows are drawn as cards, is shown.
+    #[cfg(test)]
+    pub(crate) fn overview_shown(&self) -> bool {
+        self.overview_key().is_some() && self.selected_row().as_deref() == self.overview_key()
+    }
+
+    /// Esc: closes the overlay, else goes back from a row's page to the overview.
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.is_some() {
+            self.close_overlay(window, cx);
+        } else if let Some(overview) = self.overview_key()
+            && self.selected_row().as_deref() != Some(overview)
+        {
+            self.select_row(overview.to_string(), cx);
+        }
     }
 
     pub fn has_overlay(&self) -> bool {
@@ -153,6 +190,7 @@ impl Shell {
         let folders = self.folders();
         let display_of = |module_ix: usize| folders.iter().position(|(m, _)| *m == module_ix);
         let mut entries: Vec<Entry> = Vec::new();
+        const KEYS: [&str; 9] = ["⌘1", "⌘2", "⌘3", "⌘4", "⌘5", "⌘6", "⌘7", "⌘8", "⌘9"];
         for (at, (_, folder)) in folders.iter().enumerate() {
             entries.push(Entry {
                 item: PaletteItem {
@@ -161,8 +199,16 @@ impl Shell {
                     alias: folder.id.to_string(),
                 },
                 target: Target::Folder(at),
+                group: crate::strings::PALETTE_GO(),
+                detail: folder.value.clone().unwrap_or_default(),
+                icon: match folder.icon {
+                    crate::module::FolderIcon::Svg(data) => data,
+                    crate::module::FolderIcon::Text(_) => crate::palette::GO_ICON,
+                },
+                shortcut: KEYS.get(at).copied(),
             });
         }
+        let here = folders.get(self.folder).map(|(_, f)| (f.label, f.icon));
         for row in self.current_rows() {
             entries.push(Entry {
                 item: PaletteItem {
@@ -174,6 +220,13 @@ impl Shell {
                     folder: self.folder,
                     key: row.key,
                 },
+                group: here.map_or("", |h| h.0),
+                detail: row.trailing,
+                icon: match here.map(|h| h.1) {
+                    Some(crate::module::FolderIcon::Svg(data)) => data,
+                    _ => crate::palette::GO_ICON,
+                },
+                shortcut: None,
             });
         }
         for (module_ix, module) in self.modules.iter().enumerate() {
@@ -192,8 +245,48 @@ impl Shell {
                         row: command.row,
                         run: command.run,
                     },
+                    group: crate::strings::PALETTE_DO(),
+                    detail: String::new(),
+                    icon: crate::palette::COMMAND_ICON,
+                    shortcut: None,
                 });
             }
+        }
+        entries.push(Entry {
+            item: PaletteItem {
+                key: "settings".to_string(),
+                label: crate::strings::SETTINGS().to_string(),
+                alias: "settings preferences".to_string(),
+            },
+            target: Target::Command {
+                folder: self.folder,
+                row: None,
+                run: Box::new(crate::settings_window::open),
+            },
+            group: crate::strings::PALETTE_DO(),
+            detail: crate::strings::SETTINGS_DETAIL().to_string(),
+            icon: crate::palette::THEME_ICON,
+            shortcut: Some("⌘,"),
+        });
+        // Themes switch the look, not the place: they stay on the current folder.
+        for theme in crate::theme::themes::ALL {
+            let id = theme.id;
+            entries.push(Entry {
+                item: PaletteItem {
+                    key: format!("theme:{id}"),
+                    label: crate::strings::THEME_ENTRY().replace("{name}", theme.label()),
+                    alias: format!("theme {id}"),
+                },
+                target: Target::Command {
+                    folder: self.folder,
+                    row: None,
+                    run: Box::new(move |cx| crate::theme::active::set(id, cx)),
+                },
+                group: crate::strings::PALETTE_THEMES(),
+                detail: String::new(),
+                icon: crate::palette::THEME_ICON,
+                shortcut: None,
+            });
         }
         entries
     }
@@ -240,6 +333,10 @@ impl Shell {
     fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         let was = std::mem::replace(&mut self.visible, visible);
         if was != visible {
+            // macOS sends no notice for the Reduce motion switch; coming back reads it again.
+            if visible {
+                cx.set_reduce_motion(crate::theme::reduce_motion());
+            }
             self.tell_shown(visible, cx);
         }
         if visible && std::mem::take(&mut self.stale) {
@@ -306,8 +403,15 @@ impl Shell {
         let Some(current) = self.selected_row() else {
             return;
         };
-        let at = rows.iter().position(|r| r.key == current).unwrap_or(0);
-        let next = at.saturating_add_signed(delta).min(rows.len() - 1);
+        let Some(last) = rows.len().checked_sub(1) else {
+            return;
+        };
+        let next = match rows.iter().position(|r| r.key == current) {
+            Some(at) => at.saturating_add_signed(delta).min(last),
+            // The overview is not a row: Down enters the first row, Up stays.
+            None if delta > 0 => 0,
+            None => return,
+        };
         self.set_row(rows[next].key.clone(), cx);
         cx.notify();
     }
@@ -315,9 +419,10 @@ impl Shell {
     /// Creates the focus handle and the appearance follow on the first frame.
     fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) -> FocusHandle {
         if self._appearance.is_none() {
-            Theme::sync_system_appearance(Some(window), cx);
-            self._appearance = Some(window.observe_window_appearance(|window, cx| {
-                Theme::sync_system_appearance(Some(window), cx);
+            crate::theme::follow_mode(cx);
+            // Only "Match system" follows a change; a fixed light or dark stays.
+            self._appearance = Some(window.observe_window_appearance(|_, cx| {
+                crate::theme::follow_mode(cx);
             }));
             self.visible = window.is_visible();
             self._visibility = Some(
@@ -347,52 +452,46 @@ impl Render for Shell {
         let focus = self.attach(window, cx);
         let collapsed = window.viewport_size().width < COLLAPSE_BELOW;
         // One folder needs no names to choose between: an icon rail until a second registers.
-        let rail = collapsed || self.modules.len() < 2;
+        let rail =
+            collapsed || self.modules.len() < 2 || crate::settings::get(cx).sidebar_collapsed;
+        window.set_traffic_light_position(if rail {
+            folders::LIGHTS_RAIL
+        } else {
+            folders::LIGHTS_WIDE
+        });
         let folder_entries: Vec<FolderEntry> = self.folders().into_iter().map(|(_, f)| f).collect();
-        let rows = self.current_rows();
         let selected = self.selected_row();
         let c = crate::theme::colors(cx);
-        let (bg, fg) = (c.bg, c.text);
+        let (bg, fg) = (c.tint, c.text);
 
         let body = if folder_entries.is_empty() {
             detail::empty(cx)
         } else {
             let folder_pane = folders::render(&folder_entries, self.folder, rail, cx);
-            let list_pane = list::render(&rows, selected.as_deref(), cx);
+            let overview = self.overview_key();
+            let back = overview.filter(|o| selected.as_deref() != Some(*o));
             let detail_pane =
-                detail::render(self.current_module(), selected.as_deref(), window, cx);
+                detail::render(self.current_module(), selected.as_deref(), back, window, cx);
             if rail {
                 div()
                     .size_full()
                     .flex()
                     .child(div().w(folders::ICON_WIDTH).h_full().child(folder_pane))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            h_resizable(if collapsed {
-                                "shell-narrow"
-                            } else {
-                                "shell-rail"
-                            })
-                            .child(resizable_panel().size(list::WIDTH).child(list_pane))
-                            .child(resizable_panel().child(detail_pane)),
-                        ),
-                    )
+                    .child(div().flex_1().min_w_0().h_full().child(detail_pane))
                     .into_any_element()
             } else {
-                h_resizable("shell-wide")
+                // The folder panel floats as a card; no divider or drag handle between panes.
+                div()
+                    .size_full()
+                    .flex()
                     .child(
-                        resizable_panel()
-                            .size(folders::WIDE_WIDTH)
-                            .size_range(px(160.0)..px(320.0))
+                        div()
+                            .w(folders::WIDE_WIDTH)
+                            .flex_none()
+                            .h_full()
                             .child(folder_pane),
                     )
-                    .child(
-                        resizable_panel()
-                            .size(list::WIDTH)
-                            .size_range(px(220.0)..px(480.0))
-                            .child(list_pane),
-                    )
-                    .child(resizable_panel().child(detail_pane))
+                    .child(div().flex_1().min_w_0().h_full().child(detail_pane))
                     .into_any_element()
             }
         };
@@ -409,10 +508,22 @@ impl Render for Shell {
             .on_action(cx.listener(|this, a: &SelectRow, _, cx| this.select_row(a.0.clone(), cx)))
             .on_action(cx.listener(|this, _: &NextRow, _, cx| this.step_row(1, cx)))
             .on_action(cx.listener(|this, _: &PrevRow, _, cx| this.step_row(-1, cx)))
-            .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.close_overlay(window, cx)))
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(DRAG_H))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move()),
+            )
             .on_action(
                 cx.listener(|this, _: &OpenPalette, window, cx| this.open_palette(window, cx)),
             )
+            .on_action(cx.listener(|_, _: &ToggleSidebar, _, cx| {
+                crate::settings::update(cx, |s| s.sidebar_collapsed = !s.sidebar_collapsed)
+            }))
             .child(body)
             .children(
                 self.overlay
