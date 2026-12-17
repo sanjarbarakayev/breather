@@ -68,8 +68,8 @@ Restart your Claude sessions. Each new session starts with a short note on the M
 
 ### Update
 
-The plugin is now 0.3.0, with four hooks. If you have 0.2.0, pull the new code, run `bash install.sh`
-again, then:
+The plugin is now 0.3.1: the hook before a tool runs covers every tool, not only Bash. If you have 0.3.0
+or older, pull the new code, run `bash install.sh` again, then:
 
 ```sh
 claude plugin update breather@breather-local

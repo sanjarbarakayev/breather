@@ -275,3 +275,4 @@ echo "binaries: $BIN_DIR, client: $LINK, app: $APP_DIR, logs: $LOG_FILE, $APP_LO
 echo "Claude plugin copied to $BREATHER_HOME/claude-plugin. To install it, run:"
 echo "  claude plugin marketplace add $BREATHER_HOME/claude-plugin"
 echo "  claude plugin install breather@breather-local"
+echo "If it is already installed: claude plugin update breather@breather-local, then restart your sessions."
