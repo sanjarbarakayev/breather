@@ -112,11 +112,17 @@ fn one(
         skipped: None,
         paths: Vec::new(),
         entry: None,
+        units: Vec::new(),
     };
     let check = || {
         if (env.stopped)() {
             return Some(Skip::Stopped);
         }
+        // The age read takes long on a big repo: it goes first, so use is listed last.
+        let recent = bulk && roots.shape(kind, path).is_ok() && {
+            let stale = |t| env.now() - t >= UNTOUCHED_MS;
+            !touched_ms(env, kind, path).is_some_and(stale)
+        };
         let open = ProcessCwds::open_files(&env.tools);
         let guard = Guard {
             tools: &env.tools,
@@ -124,10 +130,9 @@ fn one(
             apps,
             open: &open,
         };
-        let blocked = guard.blocked(kind, path).or_else(|| {
-            let stale = |t| env.now() - t >= UNTOUCHED_MS;
-            (bulk && !touched_ms(env, kind, path).is_some_and(stale)).then_some(Skip::Recent)
-        });
+        let blocked = guard
+            .blocked(kind, path)
+            .or_else(|| recent.then_some(Skip::Recent));
         // A stop kills lsof and git: their failure is the stop, not an unreadable listing.
         if (env.stopped)() {
             return Some(Skip::Stopped);

@@ -1,9 +1,9 @@
 //! Where repos are looked for: `~/.breather/config.toml` or the usual folders.
 
+use super::guard::holds_home;
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 pub const CONFIG_FILE: &str = ".breather/config.toml";
 
@@ -58,28 +58,6 @@ fn accepted(config: &Path, roots: Vec<PathBuf>, home: &Path) -> Roots {
             problem: None,
         },
     }
-}
-
-/// `dir` is `home` or an ancestor of it. Files are compared, not names: symlinks, `..`,
-/// letter case and firmlinks all reach the same folder.
-pub(super) fn holds_home(dir: &Path, home: &Path) -> bool {
-    let id = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
-    let Ok(dir) = fs::canonicalize(dir) else {
-        return false;
-    };
-    let real = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
-    let Some(wanted) = id(&real) else {
-        return false;
-    };
-    let parts: Vec<_> = real
-        .components()
-        .filter(|c| matches!(c, Component::Normal(_)))
-        .collect();
-    (0..=parts.len()).any(|from| {
-        let mut at = dir.clone();
-        at.extend(&parts[from..]);
-        id(&at) == Some(wanted)
-    })
 }
 
 fn invalid(path: &Path, why: &str) -> Roots {

@@ -31,6 +31,7 @@ use crate::theme::{
 };
 use crate::toast;
 
+mod approval;
 mod category;
 mod run;
 
@@ -184,7 +185,8 @@ fn overview(disk: &Disk, state: &DiskState, cx: &App) -> AnyElement {
         .flex()
         .flex_col()
         .child(header)
-        .children(confirm.map(|bar| div().mt_3().flex().child(bar)));
+        .children(confirm.map(|bar| div().mt_3().flex().child(bar)))
+        .children(approval::section(disk, state, cx));
     if !model.has_data() {
         return page
             .child(div().mt(px(22.0)).child(muted(strings::NO_REPORT(), &c)))

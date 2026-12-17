@@ -10,6 +10,7 @@ mod guard;
 mod lighten;
 mod remove;
 mod roots;
+mod rust_target;
 mod scan;
 mod snapshot;
 mod snooze;
@@ -28,24 +29,28 @@ mod tests_guard;
 #[cfg(test)]
 mod tests_remove;
 #[cfg(test)]
+mod tests_rust_target;
+#[cfg(test)]
 mod tests_unlink;
 mod touched;
 mod unlink;
 mod worktree;
 
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::report::{Report, RunKind, Skip, StepKind, StepResult, WorktreeRow};
+use crate::report::{Report, RunKind, Skip, StepKind, StepResult, Unit, WorktreeRow};
 use crate::sessions::{DesktopMemo, SessionRoots};
 use crate::tools::{Tool, ToolError, Tools};
 use crate::trace;
 
 pub use remove::{REMOVE_MAX, RemoveError, remove};
 pub use roots::{CONFIG_FILE, DEFAULT_ROOTS};
+pub use rust_target::{RUST_CAP_ABOVE, RUST_TRIM_ABOVE};
 pub use scan::scan;
 pub use snooze::{SNOOZE_FILE, snoozes};
 pub use worktree::act;
@@ -83,6 +88,16 @@ pub struct Env {
     pub free_space: Box<dyn Fn() -> Option<u64>>,
     /// True once the run should stop (a SIGTERM to `breather storage remove`).
     pub stopped: Box<dyn Fn() -> bool>,
+    /// What the trim may delete: the units of the dry run the user approved. It lists the rest.
+    pub rust_approved: HashSet<Unit>,
+    /// Whether the cap may delete; nothing turns it on yet.
+    pub rust_cap_live: bool,
+    /// A cargo `target/` larger than this is trimmed.
+    pub rust_trim_above: u64,
+    /// Still larger than this after the trim: the largest profile goes, once idle.
+    pub rust_cap_above: u64,
+    /// Working folders of the jobs running now; `None` when breatherd could not say.
+    pub running_cwds: Box<dyn Fn() -> Option<Vec<PathBuf>>>,
     /// Limit for one cleanup tool run (`pnpm store prune`, `docker builder prune`).
     pub step_timeout: Duration,
 }
@@ -112,6 +127,12 @@ impl Env {
             clock: Box::new(crate::facts::now_ms),
             free_space: Box::new(move || disk_free(&disk)),
             stopped: Box::new(|| false),
+            rust_approved: HashSet::new(),
+            rust_cap_live: false,
+            rust_trim_above: RUST_TRIM_ABOVE,
+            // `RUST_CAP_ABOVE` once approved: `CLAUDE.md` forbids it today.
+            rust_cap_above: u64::MAX,
+            running_cwds: Box::new(|| None),
             step_timeout: Duration::from_secs(20 * 60),
         }
     }
@@ -174,6 +195,7 @@ pub fn clean_after(env: &Env, scanned: &Report, dry_run: bool) -> Report {
     run.tool_step(StepKind::UvCachePrune, Tool::Uv, &["cache", "prune"]);
     trace::time("clean.remove_safe", || worktree::remove_safe(&mut run));
     trace::time("clean.build_caches", || caches::build_caches(&mut run));
+    trace::time("clean.rust_target", || rust_target::trim(&mut run));
     trace::time("clean.docker", || caches::docker(&mut run));
     trace::time("clean.derived_data", || caches::derived_data(&mut run));
     trace::time("clean.playwright", || apps::playwright(&mut run));
@@ -218,6 +240,7 @@ impl Run<'_> {
             skipped: Some(skip),
             paths: Vec::new(),
             entry: None,
+            units: Vec::new(),
         });
     }
 
@@ -257,6 +280,7 @@ impl Run<'_> {
             skipped,
             paths: Vec::new(),
             entry: None,
+            units: Vec::new(),
         });
     }
 }

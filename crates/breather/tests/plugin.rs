@@ -17,7 +17,7 @@ fn json(path: &str) -> Value {
 /// (event, matcher, breather hook argument, timeout in seconds)
 const WIRING: [(&str, Option<&str>, &str, u64); 4] = [
     ("SessionStart", None, "session-start", 5),
-    ("PreToolUse", Some("Bash"), "pre-tool-use", 1260),
+    ("PreToolUse", None, "pre-tool-use", 1260),
     ("PostToolUse", Some("Bash"), "post-tool-use", 5),
     (
         "PostToolUseFailure",
@@ -74,7 +74,7 @@ fn manifests_parse() {
     assert_eq!(marketplace["plugins"][0]["source"], "./breather");
     let plugin = json("breather/.claude-plugin/plugin.json");
     assert_eq!(plugin["name"], "breather");
-    assert_eq!(plugin["version"], "0.3.0");
+    assert_eq!(plugin["version"], "0.3.1");
 }
 
 #[test]

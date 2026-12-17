@@ -1,5 +1,8 @@
 //! Every theme in `themes::ALL` must stay readable and keep zone colours unambiguous.
 
+use gpui_kit::{Hsla, Rgba, rgb};
+
+use super::Colors;
 use super::def::{FieldDef, Set, ThemeDef};
 use super::themes::{self, ALL, DEFAULT};
 
@@ -208,4 +211,119 @@ fn text_on_tint_over_any_desktop() {
         }
     }
     assert!(fails.is_empty(), "{fails:#?}");
+}
+
+/// `fg` over `bg`, both opaque after blending.
+fn over(fg: Hsla, bg: Rgba) -> Rgba {
+    let f = Rgba::from(fg);
+    let mix = |a: f32, b: f32| f.a * a + (1.0 - f.a) * b;
+    Rgba {
+        r: mix(f.r, bg.r),
+        g: mix(f.g, bg.g),
+        b: mix(f.b, bg.b),
+        a: 1.0,
+    }
+}
+
+fn packed(c: Rgba) -> u32 {
+    let byte = |v: f32| (v * 255.0).round() as u32;
+    (byte(c.r) << 16) | (byte(c.g) << 8) | byte(c.b)
+}
+
+/// What a dark card sits on: the glass over both ends of a desktop and of the glass
+/// setting, and the solid window of Reduce transparency.
+fn windows(c: &Colors) -> Vec<(&'static str, Rgba)> {
+    let glass = |name, wall: u32, alpha| {
+        let mut tint = c.tint;
+        tint.a = alpha;
+        (name, over(tint, rgb(wall)))
+    };
+    vec![
+        glass("black at 0.8", 0x000000, 0.8),
+        glass("white at 0.8", 0xffffff, 0.8),
+        glass("black at 0.95", 0x000000, 0.95),
+        glass("white at 0.95", 0xffffff, 0.95),
+        ("the solid window", Rgba::from(c.bg)),
+    ]
+}
+
+#[test]
+fn dark_cards_stand_above_the_glass() {
+    let mut fails = Vec::new();
+    for t in ALL {
+        let c = super::resolve(&t.dark, true);
+        for (name, window) in windows(&c) {
+            let card = over(c.card, window);
+            let hero = over(c.hero_card, window);
+            let at = format!("{} on {name}", t.id);
+            if luminance(packed(card)) <= luminance(packed(window)) {
+                fails.push(format!("{at}: card is not above the window"));
+            }
+            if luminance(packed(hero)) <= luminance(packed(card)) {
+                fails.push(format!("{at}: hero is not above the card"));
+            }
+            for (surface_name, surface) in [("card", card), ("hero", hero)] {
+                for (role, ink, min) in [
+                    ("text", c.text, 4.5),
+                    ("muted", c.text_muted, 3.0),
+                    ("faint", c.text_faint, 3.0),
+                ] {
+                    let got = contrast(packed(Rgba::from(ink)), packed(surface));
+                    check(
+                        &mut fails,
+                        format!("{at}: {role} on {surface_name}"),
+                        got,
+                        min,
+                    );
+                }
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}
+
+/// Selected and hovered rows, hovered buttons and off switches must show on both layers.
+#[test]
+fn dark_selection_shows_on_card_and_hero() {
+    let mut fails = Vec::new();
+    for t in ALL {
+        let c = super::resolve(&t.dark, true);
+        for (name, window) in windows(&c) {
+            let card = over(c.card, window);
+            let hero = over(c.hero_card, window);
+            // Card rows hover at 0.6 of `sel`; it has to stay visible too.
+            let hover = over(c.sel.opacity(0.6), card);
+            for (what, mark, surface, min) in [
+                ("sel on card", over(c.sel, card), card, 1.15),
+                ("sel on hero", over(c.sel, hero), hero, 1.15),
+                ("row hover on card", hover, card, 1.1),
+            ] {
+                let got = contrast(packed(mark), packed(surface));
+                check(&mut fails, format!("{} on {name}: {what}", t.id), got, min);
+            }
+            let ink = contrast(packed(Rgba::from(c.text)), packed(over(c.sel, card)));
+            check(
+                &mut fails,
+                format!("{} on {name}: text on sel", t.id),
+                ink,
+                4.5,
+            );
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}
+
+#[test]
+fn light_surfaces_are_the_theme_card() {
+    for t in ALL {
+        let c = super::resolve(&t.light, false);
+        let card = Hsla::from(rgb(t.light.card));
+        assert_eq!(
+            (c.card, c.hero_card, c.sheet),
+            (card, card, card),
+            "{}",
+            t.id
+        );
+        assert_eq!(c.highlight.a, 0.0, "{}", t.id);
+    }
 }

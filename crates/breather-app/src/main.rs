@@ -19,6 +19,8 @@ fn window_options() -> WindowOptions {
         titlebar: Some(breather_app::shell::titlebar("Breather")),
         // The shell paints a translucent tint; the desktop shows through, blurred.
         window_background: WindowBackgroundAppearance::Blurred,
+        // Shorter than this the folder list and the pet no longer both fit.
+        window_min_size: Some(size(px(640.0), px(420.0))),
         ..Default::default()
     }
 }

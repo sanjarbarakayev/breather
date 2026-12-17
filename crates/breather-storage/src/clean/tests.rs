@@ -1,4 +1,3 @@
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -7,6 +6,11 @@ use crate::facts::tests::{Fixture, fixture, git, write};
 use crate::report::{Outcome, Skip, StepKind, StepResult, WorktreeRow};
 use crate::tools::Tool;
 use crate::verdict::{Reason, Verdict};
+
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../testing/fake_script.rs"
+));
 
 pub(super) const GB: u64 = 1 << 30;
 
@@ -60,9 +64,7 @@ pub(super) fn lab() -> Lab {
 impl Lab {
     pub(super) fn fake(&self, name: &str, body: &str) {
         let path = self.bin.join(name);
-        let _ = std::fs::remove_file(&path);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fake_script(&path, body);
     }
 
     pub(super) fn unfake(&self, name: &str) {

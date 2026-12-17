@@ -107,7 +107,7 @@ enum StorageVerb {
         #[arg(value_enum)]
         state: Switch,
     },
-    /// Confirm you read a dry run, so Breather.app offers a real clean (`off` takes it back)
+    /// Show what waits for approval; `on` approves it (at a terminal), `off` takes it back
     Reviewed {
         #[arg(value_enum)]
         state: Option<Switch>,
@@ -315,7 +315,7 @@ fn storage_main(verb: Option<StorageVerb>) -> ExitCode {
             enabled: matches!(state, Switch::On),
         },
         Some(StorageVerb::Reviewed { state }) => StorageCmd::Reviewed {
-            reviewed: !matches!(state, Some(Switch::Off)),
+            reviewed: state.map(|s| matches!(s, Switch::On)),
         },
     };
     let sock = match client::socket_path() {
@@ -340,6 +340,9 @@ fn storage_main(verb: Option<StorageVerb>) -> ExitCode {
     }
     let mut env = Env::for_home(&home);
     env.sessions.cache = storage::session_cache(&sock);
+    env.rust_approved = storage::approved_units(&sock).into_iter().collect();
+    let jobs_at = sock.clone();
+    env.running_cwds = Box::new(move || storage::running_cwds(&jobs_at));
     if matches!(cmd, StorageCmd::Remove { .. }) {
         storage::stop::install();
         env.stopped = Box::new(storage::stop::requested);

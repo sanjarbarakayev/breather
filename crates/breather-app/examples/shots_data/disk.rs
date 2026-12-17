@@ -1,8 +1,8 @@
 //! Storage reports for the Disk screenshots: the prototype's numbers on today's clock.
 
 use breather_proto::storage::{
-    Category, CategoryEntry, CategoryKind, Kind, Outcome, Reason, Report, RunKind, Skip, StepKind,
-    StepResult, Verdict, WorktreeRow,
+    Category, CategoryEntry, CategoryKind, Kind, Outcome, Pending, Reason, Report, RunKind, Skip,
+    StepKind, StepResult, Unit, Verdict, WorktreeRow,
 };
 use breather_proto::{StorageNow, StorageRunState, StorageVerb};
 
@@ -156,6 +156,33 @@ fn with_entries(mut c: Category, entries: Vec<CategoryEntry>) -> Category {
     c
 }
 
+/// Nine Rust build folders the cleanup would trim, none approved yet.
+pub fn pending(now: i64) -> Pending {
+    let dirs = [
+        "gpui-playground/.claude/worktrees/a-very-long-session-worktree-name-4f1c9b/crates/very-long-application-crate-name/bindings/target",
+        "breather/target",
+        "breather/.claude/worktrees/sad-fermat-a19705/target",
+        "breather/.claude/worktrees/wizardly-payne-d23f9f/target",
+        "web-ui/desktop/src-tauri/target",
+        "media-tools/.claude/worktrees/sharp-agnesi-d3bdb1/apps/desktop/src-tauri/target",
+        "acme/tools/importer/target",
+        "shop-front/desktop/src-tauri/target",
+        "signing-demo/bridge/target",
+    ];
+    Pending {
+        dry_run_ms: now - 20 * 60_000,
+        units: dirs
+            .iter()
+            .zip(1u64..)
+            .map(|(dir, ino)| Unit {
+                path: format!("{HOME}/dev/{dir}"),
+                dev: 1,
+                ino,
+            })
+            .collect(),
+    }
+}
+
 /// The clean the user just started, 80 seconds in.
 pub fn running(now: i64) -> StorageNow {
     StorageNow {
@@ -195,6 +222,7 @@ fn step(kind: StepKind, freed: Option<f64>) -> StepResult {
         skipped: None,
         paths: vec![],
         entry: None,
+        units: Vec::new(),
     }
 }
 

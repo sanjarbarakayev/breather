@@ -1,3 +1,6 @@
+mod common;
+
+use breather_storage::spawn::SpawnLocked;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -39,11 +42,12 @@ fn sample() -> Sample {
 #[test]
 fn not_running_exits_2() {
     let dir = tempfile::tempdir().unwrap();
+    common::warm_up();
     let start = Instant::now();
     let out = Command::new(env!("CARGO_BIN_EXE_breather"))
         .arg("status")
         .env("BREATHER_HOME", dir.path())
-        .output()
+        .locked_output()
         .unwrap();
     assert!(start.elapsed() < Duration::from_secs(3));
     assert_eq!(out.status.code(), Some(2));
@@ -322,7 +326,7 @@ fn resume_needs_a_ref_or_all() {
         let out = Command::new(env!("CARGO_BIN_EXE_breather"))
             .args(args)
             .env("BREATHER_HOME", dir.path())
-            .output()
+            .locked_output()
             .unwrap();
         // Usage errors and a missing daemon both exit 2; only the latter reached the socket.
         let reached = String::from_utf8_lossy(&out.stderr).contains("breatherd is not running");

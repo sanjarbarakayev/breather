@@ -409,6 +409,9 @@ pub enum Request {
     /// only dry runs and breatherd refuses a requested clean. Off by default.
     StorageReviewed {
         reviewed: Option<bool>,
+        /// With `Some(true)`: the dry run that was read, as `Pending` named it.
+        #[serde(default)]
+        dry_run_ms: Option<i64>,
     },
     /// Starts a storage run through the queue; refused while one is queued or running.
     StorageRun {
@@ -458,6 +461,11 @@ pub enum Response {
     },
     StorageReviewed {
         reviewed: bool,
+        /// What gated steps may remove.
+        #[serde(default)]
+        approved: Vec<storage::Unit>,
+        #[serde(default)]
+        pending: Option<storage::Pending>,
     },
     StorageNow(Option<StorageNow>),
 }

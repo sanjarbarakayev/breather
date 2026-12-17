@@ -106,10 +106,12 @@ impl Disk {
         self.changed(cx);
     }
 
-    /// A question asked on a category page does not outlive the page.
+    /// A question asked on a page does not outlive the page.
     pub(super) fn leave_category(&self, cx: &mut App) {
         let mut state = self.state.borrow_mut();
-        let had = state.confirm_entry.take().is_some() | state.confirm_bulk.take().is_some();
+        let had = state.confirm_entry.take().is_some()
+            | state.confirm_bulk.take().is_some()
+            | state.confirm_approve.take().is_some();
         drop(state);
         if had {
             self.changed(cx);

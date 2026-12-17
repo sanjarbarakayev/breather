@@ -32,6 +32,8 @@ fn step_name(kind: StepKind) -> &'static str {
         StepKind::NpmCacheClean => "npm cache clean",
         StepKind::Worktrees => "worktrees",
         StepKind::BuildCaches => "build caches",
+        StepKind::RustTrim => "Rust target trim",
+        StepKind::RustCap => "Rust target over the cap",
         StepKind::Docker => "docker",
         StepKind::DerivedData => "Xcode DerivedData",
         StepKind::UvCachePrune => "uv cache prune",
@@ -67,6 +69,11 @@ fn skip_text(skip: &Skip) -> String {
         Skip::NestedRepo => "a git repo or worktree lives inside".into(),
         Skip::Unreadable => "its contents could not all be checked".into(),
         Skip::Recent => "touched in the last 14 days, or the time could not be read".into(),
+        Skip::BuildRunning => "cargo is building there".into(),
+        Skip::JobRunning => "a job runs in that repo".into(),
+        Skip::JobsUnreadable => "running jobs could not be listed".into(),
+        Skip::RecentlyBuilt => "built within the last hour".into(),
+        Skip::AwaitingApproval => "waiting for approval".into(),
         Skip::Stopped => "the run was stopped".into(),
     }
 }

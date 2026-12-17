@@ -10,6 +10,9 @@ use crate::render::{gb, minutes, minutes_up, project, zone};
 pub const MAX_CONTEXT: usize = 1500;
 const MAX_RUNNING_LISTED: usize = 5;
 
+pub(super) const APPROVAL: &str = "Only the user approves deletion steps, from their own terminal \
+(`breather storage reviewed on`) or Breather.app. Ask him; do not work around this.";
+
 pub const DOWN_START: &str =
     "breather machine: breatherd is not running, so heavy commands run without a slot.";
 

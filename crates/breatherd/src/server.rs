@@ -403,20 +403,31 @@ fn respond(req: Request, ctx: &Ctx) -> Response {
                 enabled: crate::storage::auto_enabled(&ctx.store),
             }
         }
-        Request::StorageReviewed { reviewed } => {
-            if let Some(yes) = reviewed
-                && let Err(e) = crate::storage::set_reviewed(&ctx.store, yes)
-            {
-                return Response::Error(format!("{e:#}"));
+        Request::StorageReviewed {
+            reviewed,
+            dry_run_ms,
+        } => {
+            let now = now_ms();
+            let set = match reviewed {
+                Some(true) => crate::storage::approve(&ctx.store, now, dry_run_ms),
+                Some(false) => {
+                    crate::storage::set_reviewed(&ctx.store, false).map_err(|e| format!("{e:#}"))
+                }
+                None => Ok(()),
+            };
+            if let Err(e) = set {
+                return Response::Error(e);
             }
             Response::StorageReviewed {
                 reviewed: crate::storage::reviewed(&ctx.store),
+                approved: crate::storage::approved_units(&ctx.store, now),
+                pending: crate::storage::pending(&ctx.store, now),
             }
         }
         Request::StorageRun {
             verb: StorageVerb::Clean,
         } if !crate::storage::reviewed(&ctx.store) => Response::Error(
-            "review a dry run first, then confirm with: breather storage reviewed".into(),
+            "review a dry run first, then confirm with: breather storage reviewed on".into(),
         ),
         Request::StorageRun { verb } => match ctx.storage.request(&ctx.store, now_ms(), &verb) {
             Ok(()) => Response::Done("storage run started".into()),

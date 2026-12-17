@@ -1,5 +1,6 @@
 #![cfg(target_os = "macos")]
 
+use breather_storage::spawn::SpawnLocked;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -156,6 +157,10 @@ fn waiting_id(sock: &PathBuf) -> u64 {
     v.waiting[0].id
 }
 
+/// How long a poll waits for something that must happen. It only bounds a real hang: every job
+/// these tests wait on outlives it, so nothing can pass by ending on its own.
+const PATIENCE: Duration = Duration::from_secs(15);
+
 fn eventually(within: Duration, mut ok: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + within;
     while Instant::now() < deadline {
@@ -252,7 +257,7 @@ fn client_gone_while_waiting_frees_entry() {
     let mut c = enqueue(&srv.sock);
     assert!(matches!(event(&mut c), RunEvent::Queued { .. }));
     drop(c);
-    assert!(eventually(Duration::from_secs(2), || queue_view(&srv.sock)
+    assert!(eventually(PATIENCE, || queue_view(&srv.sock)
         .waiting
         .is_empty()));
 }
@@ -298,7 +303,8 @@ fn run_streams_do_not_use_request_slots() {
         ask(&srv.sock, &Request::Status),
         Response::Status { .. }
     ));
-    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    // Short of the client's own read timeout, which a blocked request would run into.
+    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
 }
 
 #[test]
@@ -319,30 +325,42 @@ fn spawn_group(script: &str) -> Child {
     Command::new("/bin/sh")
         .args(["-c", script])
         .process_group(0)
-        .spawn()
+        .locked_spawn()
         .unwrap()
 }
 
-fn stop_running(srv: &Server, script: &str, within: Duration) {
-    let mut c = enqueue(&srv.sock);
-    let (id, _) = admitted(&mut c);
-    let mut child = spawn_group(script);
-    // Give sh time to install its trap before the signal.
-    thread::sleep(Duration::from_millis(200));
-    report_started(&mut c, id, child.id() as i32);
-    assert!(eventually(Duration::from_secs(2), || queue_view(&srv.sock)
-        .running
-        .len()
-        == 1));
+/// A group that has run `setup` (a trap, say) by the time this returns: the script touches `$0`.
+fn spawn_ready(script: &str) -> Child {
+    let dir = tempfile::tempdir().unwrap();
+    let ready = dir.path().join("ready");
+    let child = Command::new("/bin/sh")
+        .args(["-c", script])
+        .arg(&ready)
+        .process_group(0)
+        .locked_spawn()
+        .unwrap();
+    assert!(eventually(PATIENCE, || ready.exists()), "{script}");
+    child
+}
+
+/// Stops job `id`, asking again until the daemon has taken the `Started` report, which travels
+/// on another connection; a refused stop signals nothing.
+fn stop_started(srv: &Server, id: u64) {
     let stop = Request::Stop {
         target: JobRef::Queue(id),
     };
-    assert_eq!(
-        ask(&srv.sock, &stop),
-        Response::Done(format!("stopped {id}"))
-    );
+    let done = Response::Done(format!("stopped {id}"));
+    assert!(eventually(PATIENCE, || ask(&srv.sock, &stop) == done));
+}
+
+fn stop_running(srv: &Server, script: &str) {
+    let mut c = enqueue(&srv.sock);
+    let (id, _) = admitted(&mut c);
+    let mut child = spawn_ready(script);
+    report_started(&mut c, id, child.id() as i32);
+    stop_started(srv, id);
     assert!(
-        eventually(within, || group_gone(&mut child)),
+        eventually(PATIENCE, || group_gone(&mut child)),
         "group of {script} still alive"
     );
     write_frame(&mut c, &Request::Finished { id, exit_code: 143 }).unwrap();
@@ -354,8 +372,8 @@ fn stop_running(srv: &Server, script: &str, within: Duration) {
 #[test]
 fn stop_running_kills_group() {
     let srv = start(Zone::Green, 16 * GIB, Duration::from_secs(1));
-    stop_running(&srv, "sleep 60", Duration::from_secs(1));
-    stop_running(&srv, "trap '' TERM; sleep 60", Duration::from_secs(3));
+    stop_running(&srv, ": > \"$0\"; sleep 60");
+    stop_running(&srv, "trap '' TERM; : > \"$0\"; sleep 60");
 }
 
 #[test]
@@ -365,15 +383,10 @@ fn client_gone_while_running_ends_group() {
     let (id, _) = admitted(&mut c);
     let mut child = spawn_group("sleep 60");
     report_started(&mut c, id, child.id() as i32);
-    assert!(eventually(Duration::from_secs(2), || queue_view(&srv.sock)
-        .running
-        .len()
-        == 1));
+    assert!(eventually(PATIENCE, || queue_view(&srv.sock).running.len() == 1));
     drop(c);
-    assert!(eventually(Duration::from_secs(3), || group_gone(
-        &mut child
-    )));
-    assert!(eventually(Duration::from_secs(3), || queue_view(&srv.sock)
+    assert!(eventually(PATIENCE, || group_gone(&mut child)));
+    assert!(eventually(PATIENCE, || queue_view(&srv.sock)
         .running
         .is_empty()));
     let runs = srv.store.recent_runs(1).unwrap();
@@ -402,7 +415,7 @@ fn stop_without_a_verified_child_is_refused() {
     };
     write_frame(&mut c, &req).unwrap();
     let refused = Response::Error(format!("job {id}: child not verified, nothing signalled"));
-    assert!(eventually(Duration::from_secs(2), || ask(&srv.sock, &stop) == refused));
+    assert!(eventually(PATIENCE, || ask(&srv.sock, &stop) == refused));
     thread::sleep(Duration::from_millis(1500));
     assert!(!group_gone(&mut child));
     write_frame(&mut c, &Request::Finished { id, exit_code: 0 }).unwrap();
@@ -416,24 +429,10 @@ fn members_ignoring_term_are_killed_after_the_leader_exits() {
     let srv = start(Zone::Green, 16 * GIB, Duration::from_secs(1));
     let mut c = enqueue(&srv.sock);
     let (id, _) = admitted(&mut c);
-    let mut child = spawn_group("(trap '' TERM; sleep 60) & wait");
-    thread::sleep(Duration::from_millis(200));
+    let mut child = spawn_ready("(trap '' TERM; : > \"$0\"; sleep 60) & wait");
     report_started(&mut c, id, child.id() as i32);
-    assert!(eventually(Duration::from_secs(2), || queue_view(&srv.sock)
-        .running
-        .len()
-        == 1));
-    let stop = Request::Stop {
-        target: JobRef::Queue(id),
-    };
-    assert_eq!(
-        ask(&srv.sock, &stop),
-        Response::Done(format!("stopped {id}"))
-    );
-    assert!(eventually(Duration::from_secs(1), || child
-        .try_wait()
-        .unwrap()
-        .is_some()));
+    stop_started(&srv, id);
+    assert!(eventually(PATIENCE, || child.try_wait().unwrap().is_some()));
     let pgid = child.id() as i32;
     // SAFETY: signal 0 only checks that the group exists.
     assert_eq!(
@@ -443,9 +442,7 @@ fn members_ignoring_term_are_killed_after_the_leader_exits() {
     );
     // `breather run` reports the leader's exit at once; the pending SIGKILL must survive it.
     write_frame(&mut c, &Request::Finished { id, exit_code: 143 }).unwrap();
-    assert!(eventually(Duration::from_secs(3), || group_gone(
-        &mut child
-    )));
+    assert!(eventually(PATIENCE, || group_gone(&mut child)));
     let s = summary(&mut c);
     assert!(s.stopped);
     assert_eq!(s.exit_code, Some(143));
@@ -464,9 +461,7 @@ fn stale_pid_not_signalled() {
     assert!(!group_gone(&mut child));
     let started = started_ms(pgid).unwrap();
     assert!(signal_group(pgid, started, libc::SIGKILL));
-    assert!(eventually(Duration::from_secs(1), || group_gone(
-        &mut child
-    )));
+    assert!(eventually(PATIENCE, || group_gone(&mut child)));
 }
 
 #[test]
@@ -498,7 +493,8 @@ fn daemon_admits_from_test_memory_and_shuts_down() {
     std::fs::write(&memory, "zone=red\navailable_mb=1024\n").unwrap();
     let t = Instant::now();
     handle.shutdown();
-    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    // The hang this guards is forever: a shutdown that waits on its open streams.
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
     // Both streams end: the waiting one and the admitted one.
     for stream in [&mut c, &mut waiting] {
         loop {

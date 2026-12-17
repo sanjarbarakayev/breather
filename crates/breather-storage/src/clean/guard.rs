@@ -4,10 +4,10 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 
 use super::LIGHTEN_DIRS;
-use super::roots::holds_home;
 use super::worktree::main_checkout;
 use crate::facts::{Git, ProcessCwds, ignored_untracked};
 use crate::report::{CategoryKind, Skip};
@@ -31,6 +31,27 @@ pub(super) struct App {
 
 pub(super) type Apps = HashMap<String, App>;
 
+/// `dir` is `home` or an ancestor of it. Files are compared, not names: symlinks, `..`,
+/// letter case and firmlinks all reach the same folder. Unreadable counts as holding it.
+pub(super) fn holds_home(dir: &Path, home: &Path) -> bool {
+    let id = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let (Ok(dir), Ok(real)) = (fs::canonicalize(dir), fs::canonicalize(home)) else {
+        return true;
+    };
+    let Some(wanted) = id(&real) else {
+        return true;
+    };
+    let parts: Vec<_> = real
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .collect();
+    (0..=parts.len()).any(|from| {
+        let mut at = dir.clone();
+        at.extend(&parts[from..]);
+        id(&at) == Some(wanted)
+    })
+}
+
 /// The category roots as real paths.
 #[derive(Debug, Clone)]
 pub(super) struct Roots {
@@ -52,6 +73,33 @@ impl Roots {
             playwright: canon(&env.playwright_browsers),
         }
     }
+
+    /// A real directory at its canonical path, directly in the category's root.
+    pub(super) fn shape(&self, kind: CategoryKind, path: &Path) -> Result<(), Skip> {
+        let meta = fs::symlink_metadata(path).map_err(gone_or_unreadable)?;
+        if !meta.is_dir() {
+            return Err(Skip::NotADirectory);
+        }
+        let real = fs::canonicalize(path).map_err(gone_or_unreadable)?;
+        if !path.is_absolute() || real != path {
+            return Err(Skip::NotAllowed);
+        }
+        let parent = path.parent().ok_or(Skip::NotAllowed)?;
+        let fits = match kind {
+            CategoryKind::LibraryCaches => {
+                parent == self.library_caches
+                    && path != self.playwright
+                    && path.file_name().is_some_and(|n| n != PLAYWRIGHT)
+            }
+            CategoryKind::DerivedData => parent == self.derived_data,
+            // A checkout at or above home: its `dist` could be the user's own `~/dist`.
+            CategoryKind::BuildOutput => {
+                build_shape(&self.dev_roots, parent, path) && !holds_home(parent, &self.home)
+            }
+            _ => false,
+        };
+        if fits { Ok(()) } else { Err(Skip::NotAllowed) }
+    }
 }
 
 pub(super) struct Guard<'a> {
@@ -65,12 +113,12 @@ pub(super) struct Guard<'a> {
 impl Guard<'_> {
     /// `None` when `path` may go: shape, git, nested repos, then use, cheapest first.
     pub(super) fn blocked(&self, kind: CategoryKind, path: &Path) -> Option<Skip> {
-        if let Err(skip) = self.shape(kind, path) {
+        if let Err(skip) = self.roots.shape(kind, path) {
             return Some(skip);
         }
         let parent = path.parent()?;
         if kind == CategoryKind::BuildOutput
-            && let Some(skip) = self.git(parent, path)
+            && let Some(skip) = git_blocks(self.tools, parent, path)
         {
             return Some(skip);
         }
@@ -85,56 +133,6 @@ impl Guard<'_> {
             Err(()) => return Some(Skip::Unreadable),
         }
         self.in_use(kind, path)
-    }
-
-    /// A real directory at its canonical path, directly in the category's root.
-    fn shape(&self, kind: CategoryKind, path: &Path) -> Result<(), Skip> {
-        let meta = fs::symlink_metadata(path).map_err(gone_or_unreadable)?;
-        if !meta.is_dir() {
-            return Err(Skip::NotADirectory);
-        }
-        let real = fs::canonicalize(path).map_err(gone_or_unreadable)?;
-        if !path.is_absolute() || real != path {
-            return Err(Skip::NotAllowed);
-        }
-        let parent = path.parent().ok_or(Skip::NotAllowed)?;
-        let r = self.roots;
-        let fits = match kind {
-            CategoryKind::LibraryCaches => {
-                parent == r.library_caches
-                    && path != r.playwright
-                    && path.file_name().is_some_and(|n| n != PLAYWRIGHT)
-            }
-            CategoryKind::DerivedData => parent == r.derived_data,
-            CategoryKind::BuildOutput => {
-                build_shape(&r.dev_roots, parent, path) && !holds_home(parent, &r.home)
-            }
-            _ => false,
-        };
-        if fits { Ok(()) } else { Err(Skip::NotAllowed) }
-    }
-
-    /// The parent is a main checkout; git reports `dir` ignored, tracks nothing in it,
-    /// and lists none of its worktrees inside it.
-    fn git(&self, main: &Path, dir: &Path) -> Option<Skip> {
-        if main_checkout(self.tools, main).as_deref() != Some(main) {
-            return Some(Skip::NotAllowed);
-        }
-        let git = Git { tools: self.tools };
-        let rel = dir.file_name()?.to_str()?;
-        match ignored_untracked(&git, main, rel) {
-            Some(true) => {}
-            Some(false) => return Some(Skip::Tracked),
-            None => return Some(Skip::GitUnreadable),
-        }
-        let Some(list) = git.out(main, &["worktree", "list", "--porcelain"]) else {
-            return Some(Skip::GitUnreadable);
-        };
-        let nested = list
-            .lines()
-            .filter_map(|l| l.strip_prefix("worktree "))
-            .any(|wt| inside(&canon(Path::new(wt)), dir));
-        nested.then_some(Skip::NestedRepo)
     }
 
     /// A build folder is in use while anything works in its repo (`next dev`, `cargo`);
@@ -159,6 +157,31 @@ impl Guard<'_> {
             app: app.name.clone(),
         })
     }
+}
+
+/// `main` is a main checkout; git reports `dir` ignored, tracks nothing in it, and lists
+/// none of its worktrees inside it.
+pub(super) fn git_blocks(tools: &Tools, main: &Path, dir: &Path) -> Option<Skip> {
+    if main_checkout(tools, main).as_deref() != Some(main) {
+        return Some(Skip::NotAllowed);
+    }
+    let git = Git { tools };
+    let Some(rel) = dir.strip_prefix(main).ok().and_then(Path::to_str) else {
+        return Some(Skip::NotAllowed);
+    };
+    match ignored_untracked(&git, main, rel) {
+        Some(true) => {}
+        Some(false) => return Some(Skip::Tracked),
+        None => return Some(Skip::GitUnreadable),
+    }
+    let Some(list) = git.out(main, &["worktree", "list", "--porcelain"]) else {
+        return Some(Skip::GitUnreadable);
+    };
+    let nested = list
+        .lines()
+        .filter_map(|l| l.strip_prefix("worktree "))
+        .any(|wt| inside(&canon(Path::new(wt)), dir));
+    nested.then_some(Skip::NestedRepo)
 }
 
 /// `dir` is one of `LIGHTEN_DIRS` directly in `main`, strictly under one of the dev roots.

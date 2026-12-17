@@ -30,6 +30,7 @@ fn report() -> Report {
             skipped: Some(Skip::DockerNotRunning),
             paths: vec![],
             entry: None,
+            units: Vec::new(),
         }],
         worktrees: vec![],
         categories: vec![],
@@ -56,9 +57,13 @@ fn storage_requests_round_trip() {
         Request::StorageRun {
             verb: StorageVerb::DryRun,
         },
-        Request::StorageReviewed { reviewed: None },
+        Request::StorageReviewed {
+            reviewed: None,
+            dry_run_ms: None,
+        },
         Request::StorageReviewed {
             reviewed: Some(true),
+            dry_run_ms: Some(5),
         },
         Request::StorageNow,
         Request::StorageStop,
@@ -78,7 +83,11 @@ fn storage_responses_round_trip() {
     for resp in [
         Response::StorageReport(None),
         Response::StorageAuto { enabled: false },
-        Response::StorageReviewed { reviewed: true },
+        Response::StorageReviewed {
+            reviewed: true,
+            approved: vec![],
+            pending: None,
+        },
         Response::StorageReport(Some(report())),
         Response::StorageLog(vec![ReportSummary::of(&report()); 2]),
         Response::StorageNow(None),

@@ -13,7 +13,10 @@ use std::io;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
-use breather_proto::storage::{Action, CategoryKind, Report, RunKind, RunOrigin};
+use breather_proto::storage::{
+    APPROVAL_MAX_AGE_MS, Action, CategoryKind, Pending, Report, RunKind, RunOrigin, Skip, StepKind,
+    Unit,
+};
 use breather_proto::{StorageVerb, Zone};
 
 const GIB: u64 = 1 << 30;
@@ -54,7 +57,88 @@ pub fn reviewed(store: &crate::store::Store) -> bool {
 }
 
 pub fn set_reviewed(store: &crate::store::Store, yes: bool) -> anyhow::Result<()> {
+    if !yes {
+        store.set_setting(APPROVED_UNITS_SETTING, "[]")?;
+    }
     store.set_setting(REVIEWED_SETTING, if yes { "yes" } else { "no" })
+}
+
+/// The units a gated step may remove, as JSON. A step added after the flag existed deletes
+/// only what is in here, so an old "yes" covers none of it.
+pub const APPROVED_UNITS_SETTING: &str = "storage.approved_units";
+/// How far back the newest dry run is looked for.
+const DRY_RUN_SEARCH: u32 = 20;
+
+/// An approval as stored: it lasts as long as the dry run it was given for.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Approved {
+    dry_run_ms: i64,
+    units: Vec<Unit>,
+}
+
+/// A time ahead of the clock would never expire, so it does not count.
+fn approvable(now_ms: i64, dry_run_ms: i64) -> bool {
+    now_ms
+        .checked_sub(dry_run_ms)
+        .is_some_and(|age| (0..=APPROVAL_MAX_AGE_MS).contains(&age))
+}
+
+/// What may be deleted now; none when unset, unreadable or expired.
+pub fn approved_units(store: &crate::store::Store, now_ms: i64) -> Vec<Unit> {
+    let Ok(Some(value)) = store.setting(APPROVED_UNITS_SETTING) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Approved>(&value)
+        .ok()
+        .filter(|a| approvable(now_ms, a.dry_run_ms))
+        .map_or_else(Vec::new, |a| a.units)
+}
+
+/// The newest dry run, while it is recent enough to approve.
+pub fn pending(store: &crate::store::Store, now_ms: i64) -> Option<Pending> {
+    let newest = store
+        .storage_reports(DRY_RUN_SEARCH)
+        .ok()?
+        .into_iter()
+        .find(|r| r.kind == RunKind::DryRun)?;
+    if !approvable(now_ms, newest.finished_ms) {
+        return None;
+    }
+    Some(Pending {
+        dry_run_ms: newest.finished_ms,
+        units: newest
+            .steps
+            .into_iter()
+            .filter(|s| s.kind == StepKind::RustTrim && s.skipped == Some(Skip::DryRun))
+            .flat_map(|s| s.units)
+            .collect(),
+    })
+}
+
+/// "Yes" for the dry run that was read, named by its time: its units replace those
+/// approved before. One that lists none keeps them.
+pub fn approve(
+    store: &crate::store::Store,
+    now_ms: i64,
+    dry_run_ms: Option<i64>,
+) -> Result<(), String> {
+    let read = pending(store, now_ms)
+        .filter(|p| Some(p.dry_run_ms) == dry_run_ms)
+        .ok_or(
+            "that is not the newest dry run of the last 7 days: run `breather storage clean --dry-run`, \
+             read it, then confirm",
+        )?;
+    let save = || -> anyhow::Result<()> {
+        if !read.units.is_empty() {
+            let approved = Approved {
+                dry_run_ms: read.dry_run_ms,
+                units: read.units.clone(),
+            };
+            store.set_setting(APPROVED_UNITS_SETTING, &serde_json::to_string(&approved)?)?;
+        }
+        set_reviewed(store, true)
+    };
+    save().map_err(|e| format!("{e:#}"))
 }
 
 /// Local calendar day (days since the epoch in the local zone) and hour, 0-23.
@@ -242,7 +326,7 @@ pub fn spawn_run(bin_dir: &Path, verb: &StorageVerb, log: &Path) -> io::Result<C
     .stderr(err)
     .current_dir("/");
     detach(&mut cmd);
-    cmd.spawn()
+    breather_storage::spawn::spawn(&mut cmd)
 }
 
 #[cfg(target_os = "macos")]
@@ -296,12 +380,74 @@ fn utc_offset_secs(_secs: i64) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
+
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../testing/fake_script.rs"
+    ));
 
     use breather_proto::storage::{Action, RunKind};
 
     use super::*;
+
+    #[test]
+    fn an_approval_expires_with_its_dry_run() {
+        use breather_proto::storage::{Report, StepResult};
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(&dir.path().join("breatherd.db")).unwrap();
+        let unit = Unit {
+            path: "/r/a".into(),
+            dev: 1,
+            ino: 2,
+        };
+        let dry_run = |at: i64, units: Vec<Unit>| Report {
+            kind: RunKind::DryRun,
+            started_ms: at - 1,
+            finished_ms: at,
+            free_before: None,
+            free_after: None,
+            steps: vec![StepResult {
+                kind: StepKind::RustTrim,
+                freed_measured: None,
+                detail: String::new(),
+                skipped: Some(Skip::DryRun),
+                paths: Vec::new(),
+                entry: None,
+                units,
+            }],
+            worktrees: Vec::new(),
+            categories: Vec::new(),
+            log: Vec::new(),
+        };
+        let day = 24 * HOUR;
+        store
+            .insert_storage_report(&dry_run(T0, vec![unit.clone()]), RunOrigin::Manual)
+            .unwrap();
+        approve(&store, T0 + 1, Some(T0)).unwrap();
+        assert_eq!(
+            approved_units(&store, T0 + 7 * day),
+            std::slice::from_ref(&unit)
+        );
+        assert!(approved_units(&store, T0 + 7 * day + 1).is_empty());
+        // A time ahead of the clock never expires, so it does not count.
+        assert!(approved_units(&store, T0 - 1).is_empty());
+        assert!(pending(&store, T0 - 1).is_none());
+        let absurd = format!("{{\"dry_run_ms\":{},\"units\":[]}}", i64::MIN);
+        store.set_setting(APPROVED_UNITS_SETTING, &absurd).unwrap();
+        assert!(approved_units(&store, T0).is_empty());
+        store
+            .set_setting(APPROVED_UNITS_SETTING, "{broken")
+            .unwrap();
+        assert!(approved_units(&store, T0 + 1).is_empty());
+        approve(&store, T0 + 1, Some(T0)).unwrap();
+        // A later dry run that lists nothing does not renew the old units.
+        store
+            .insert_storage_report(&dry_run(T0 + 6 * day, Vec::new()), RunOrigin::Manual)
+            .unwrap();
+        approve(&store, T0 + 6 * day, Some(T0 + 6 * day)).unwrap();
+        assert!(approved_units(&store, T0 + 8 * day).is_empty());
+    }
 
     const GIB: u64 = 1 << 30;
     const HOUR: i64 = 3_600_000;
@@ -439,8 +585,7 @@ mod tests {
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         let breather = bin.join("breather");
-        std::fs::write(&breather, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&breather, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fake_script(&breather, body);
         (dir, bin)
     }
 
@@ -507,17 +652,25 @@ mod tests {
         let verb = StorageVerb::Remove {
             kind: CategoryKind::LibraryCaches,
             paths: vec!["/c/a b".into(), "/c/d".into()],
-            bulk: false,
-        };
-        let want = ["remove", "--kind", "library-caches", "--", "/c/a b", "/c/d"];
-        assert_eq!(verb_args(&verb), want.map(OsString::from));
-        let bulk = StorageVerb::Remove {
-            kind: CategoryKind::DerivedData,
-            paths: vec!["/d".into()],
             bulk: true,
         };
-        let want = ["remove", "--kind", "derived-data", "--bulk", "--", "/d"];
-        assert_eq!(verb_args(&bulk), want.map(OsString::from));
+        let want = [
+            "remove",
+            "--kind",
+            "library-caches",
+            "--bulk",
+            "--",
+            "/c/a b",
+            "/c/d",
+        ];
+        assert_eq!(verb_args(&verb), want.map(OsString::from));
+        let one = StorageVerb::Remove {
+            kind: CategoryKind::LibraryCaches,
+            paths: vec!["/c/d".into()],
+            bulk: false,
+        };
+        let want = ["remove", "--kind", "library-caches", "--", "/c/d"];
+        assert_eq!(verb_args(&one), want.map(OsString::from));
         // A removal is no clean: it neither spaces nor stands in for the daily run.
         let mut t = StorageTrigger::default();
         t.started(T0, at(14), &verb);

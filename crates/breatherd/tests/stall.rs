@@ -2,6 +2,7 @@
 
 mod common;
 
+use breather_storage::spawn::SpawnLocked;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
@@ -128,7 +129,7 @@ fn quiet_job(out: &Path) -> Kid {
         .args(["-c", "sleep 60"])
         .stdout(file.try_clone().unwrap())
         .stderr(file)
-        .spawn()
+        .locked_spawn()
         .unwrap();
     let kid = Kid(child);
     thread::sleep(Duration::from_millis(100));

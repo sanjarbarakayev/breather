@@ -2,6 +2,7 @@
 
 mod common;
 
+use breather_storage::spawn::SpawnLocked;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use breather::client;
 use breather_proto::{Request, Response};
-use common::{Daemon, GREEN, RED, eventually};
+use common::{Daemon, GREEN, PATIENCE, RED, eventually};
 
 fn breather(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_breather"));
@@ -23,7 +24,7 @@ fn breather(home: &Path) -> Command {
 }
 
 fn breather_out(home: &Path, args: &[&str]) -> Output {
-    breather(home).args(args).output().unwrap()
+    breather(home).args(args).locked_output().unwrap()
 }
 
 /// `breather run` in the background with its stderr in a file, so a test can read it while it waits.
@@ -34,7 +35,7 @@ fn spawn_run(home: &Path, args: &[&str]) -> (Child, PathBuf) {
         .args(args)
         .stdout(Stdio::null())
         .stderr(File::create(&err).unwrap())
-        .spawn()
+        .locked_spawn()
         .unwrap();
     (child, err)
 }
@@ -66,6 +67,7 @@ fn no_running_job(home: &Path) -> bool {
 #[test]
 fn passthrough_when_daemon_down() {
     let dir = tempfile::tempdir().unwrap();
+    common::warm_up();
     let start = Instant::now();
     let out = breather_out(dir.path(), &["run", "--", "/bin/sh", "-c", "exit 7"]);
     assert!(start.elapsed() < Duration::from_secs(3));
@@ -109,7 +111,7 @@ fn waits_in_red_then_runs_on_green() {
     let d = Daemon::start(RED);
     let (mut child, err) = spawn_run(d.dir.path(), &["--", "/bin/sh", "-c", "exit 0"]);
     assert!(
-        eventually(Duration::from_secs(2), || {
+        eventually(PATIENCE, || {
             let out = breather_out(d.dir.path(), &["jobs"]);
             String::from_utf8_lossy(&out.stdout).contains("Queued\n  #1 other")
         }),
@@ -123,8 +125,7 @@ fn waits_in_red_then_runs_on_green() {
         "{stderr}"
     );
     d.set_memory(GREEN);
-    let status =
-        exit_within(&mut child, Duration::from_secs(4)).expect("breather run still waiting");
+    let status = exit_within(&mut child, PATIENCE).expect("breather run still waiting");
     assert_eq!(status.code(), Some(0));
 }
 
@@ -138,8 +139,7 @@ fn stop_while_waiting_exits_143() {
         String::from_utf8_lossy(&out.stdout),
         format!("stopped {id}\n")
     );
-    let status =
-        exit_within(&mut child, Duration::from_secs(3)).expect("breather run still waiting");
+    let status = exit_within(&mut child, PATIENCE).expect("breather run still waiting");
     assert_eq!(status.code(), Some(143));
     assert!(
         text(&err).contains("breather: stopped by the user\n"),
@@ -176,8 +176,7 @@ fn allow_in_red() {
         String::from_utf8_lossy(&out.stdout),
         format!("allowed {id}\n")
     );
-    let status =
-        exit_within(&mut child, Duration::from_secs(3)).expect("breather run still waiting");
+    let status = exit_within(&mut child, PATIENCE).expect("breather run still waiting");
     assert_eq!(status.code(), Some(0));
     assert!(
         text(&err).contains("breather: starting (allowed by the user)\n"),
@@ -193,8 +192,7 @@ fn max_wait_starts_anyway() {
         d.dir.path(),
         &["--max-wait", "1", "--", "/bin/sh", "-c", "exit 0"],
     );
-    let status =
-        exit_within(&mut child, Duration::from_secs(3)).expect("breather run still waiting");
+    let status = exit_within(&mut child, PATIENCE).expect("breather run still waiting");
     assert_eq!(status.code(), Some(0));
     assert!(
         text(&err).contains("breather: starting (no slot after 1 min, started anyway)\n"),
@@ -209,11 +207,11 @@ fn running_group(d: &Daemon) -> (Child, i32) {
     let script = format!("echo $$ > {}; sleep 60 & sleep 60; wait", pidfile.display());
     let (child, _) = spawn_run(d.dir.path(), &["--", "/bin/sh", "-c", &script]);
     let mut pgid = 0;
-    assert!(eventually(Duration::from_secs(4), || {
+    assert!(eventually(PATIENCE, || {
         pgid = text(&pidfile).trim().parse().unwrap_or(0);
         pgid > 0
     }));
-    assert!(eventually(Duration::from_secs(2), || d.running_len() == 1));
+    assert!(eventually(PATIENCE, || d.running_len() == 1));
     // The daemon verifies the child's start time after `Started`; give it that moment.
     thread::sleep(Duration::from_millis(300));
     (child, pgid)
@@ -225,13 +223,10 @@ fn sigterm_to_breather_run_ends_child_group() {
     let (mut child, pgid) = running_group(&d);
     // SAFETY: kill only sends a signal to the breather run child of this test.
     unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
-    assert!(eventually(Duration::from_secs(2), || group_gone(pgid)));
-    let status =
-        exit_within(&mut child, Duration::from_secs(2)).expect("breather run still running");
+    assert!(eventually(PATIENCE, || group_gone(pgid)));
+    let status = exit_within(&mut child, PATIENCE).expect("breather run still running");
     assert_eq!(status.code(), Some(143));
-    assert!(eventually(Duration::from_secs(2), || no_running_job(
-        d.dir.path()
-    )));
+    assert!(eventually(PATIENCE, || no_running_job(d.dir.path())));
 }
 
 #[test]
@@ -240,10 +235,8 @@ fn sigkill_to_breather_run_daemon_ends_job() {
     let (mut child, pgid) = running_group(&d);
     child.kill().unwrap();
     child.wait().unwrap();
-    assert!(eventually(Duration::from_secs(3), || group_gone(pgid)));
-    assert!(eventually(Duration::from_secs(3), || no_running_job(
-        d.dir.path()
-    )));
+    assert!(eventually(PATIENCE, || group_gone(pgid)));
+    assert!(eventually(PATIENCE, || no_running_job(d.dir.path())));
 }
 
 #[test]
@@ -253,11 +246,10 @@ fn sigint_while_waiting_exits_130_and_leaves_the_queue() {
     d.waiting_id();
     // SAFETY: kill only sends a signal to the breather run child of this test.
     unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
-    let status =
-        exit_within(&mut child, Duration::from_secs(2)).expect("breather run still waiting");
+    let status = exit_within(&mut child, PATIENCE).expect("breather run still waiting");
     assert_eq!(status.code(), Some(130));
     let sock = d.sock();
-    assert!(eventually(Duration::from_secs(2), || matches!(
+    assert!(eventually(PATIENCE, || matches!(
         client::request(&sock, &Request::Queue),
         Ok(Response::Queue(v)) if v.waiting.is_empty()
     )));
@@ -267,11 +259,9 @@ fn sigint_while_waiting_exits_130_and_leaves_the_queue() {
 fn daemon_gone_while_waiting_runs_anyway() {
     let mut d = Daemon::start(RED);
     let (mut child, err) = spawn_run(d.dir.path(), &["--", "/bin/sh", "-c", "exit 5"]);
-    assert!(eventually(Duration::from_secs(3), || text(&err)
-        .contains("breather: queued")));
+    assert!(eventually(PATIENCE, || text(&err).contains("breather: queued")));
     d.shutdown();
-    let status =
-        exit_within(&mut child, Duration::from_secs(12)).expect("breather run still waiting");
+    let status = exit_within(&mut child, PATIENCE).expect("breather run still waiting");
     assert_eq!(status.code(), Some(5));
     assert!(
         text(&err).contains("breather: lost breatherd; running without a slot\n"),
@@ -299,6 +289,7 @@ fn busy_daemon_is_retried_then_skipped() {
             }
         }
     });
+    common::warm_up();
     let start = Instant::now();
     let out = breather_out(dir.path(), &["run", "--", "/bin/sh", "-c", "exit 4"]);
     assert!(start.elapsed() < Duration::from_secs(3));
@@ -329,17 +320,16 @@ fn daemon_gone_while_running_keeps_the_command() {
         go.display()
     );
     let (mut child, err) = spawn_run(d.dir.path(), &["--", "/bin/sh", "-c", &script]);
-    assert!(eventually(Duration::from_secs(5), || started.exists()));
+    assert!(eventually(PATIENCE, || started.exists()));
     d.shutdown();
     let lost = "breather: lost breatherd; the command keeps running\n";
     assert!(
-        eventually(Duration::from_secs(3), || text(&err).contains(lost)),
+        eventually(PATIENCE, || text(&err).contains(lost)),
         "{}",
         text(&err)
     );
     std::fs::write(&go, "").unwrap();
-    let status =
-        exit_within(&mut child, Duration::from_secs(3)).expect("breather run still running");
+    let status = exit_within(&mut child, PATIENCE).expect("breather run still running");
     assert_eq!(status.code(), Some(6));
     assert!(!text(&err).contains("breather: done"), "{}", text(&err));
 }
@@ -396,7 +386,7 @@ impl Pty {
                 Ok(())
             });
         }
-        let child = cmd.spawn().unwrap();
+        let child = cmd.locked_spawn().unwrap();
         drop(slave);
         let out = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&out);
@@ -425,7 +415,7 @@ impl Pty {
 
     fn wait_for(&self, text: &str) {
         assert!(
-            eventually(Duration::from_secs(5), || self.output().contains(text)),
+            eventually(PATIENCE, || self.output().contains(text)),
             "no {text:?} in {}",
             self.output()
         );
@@ -445,10 +435,8 @@ fn command_reading_the_terminal_is_not_stopped() {
     );
     pty.wait_ready();
     pty.write(b"hello\n");
-    let status = exit_within(&mut child, Duration::from_secs(3));
-    assert!(eventually(Duration::from_secs(1), || pty
-        .output()
-        .contains("got hello")));
+    let status = exit_within(&mut child, PATIENCE);
+    assert!(eventually(PATIENCE, || pty.output().contains("got hello")));
     assert_eq!(status.and_then(|s| s.code()), Some(0), "{}", pty.output());
 }
 
@@ -459,7 +447,7 @@ fn ctrl_c_on_the_terminal_ends_the_command() {
         Pty::spawn(dir.path(), &["--", "/bin/sh", "-c", "echo ready; read x"]);
     pty.wait_ready();
     pty.write(&[0x03]);
-    let status = exit_within(&mut child, Duration::from_secs(3));
+    let status = exit_within(&mut child, PATIENCE);
     if status.is_none() {
         let _ = child.kill();
     }
@@ -487,7 +475,7 @@ impl Shell {
         let script = format!("echo $$ > {}; {script}", sh.pgid_file.display());
         sh.line(&format!("\"$Breather\" run -- /bin/sh -c '{script}'"));
         sh.pty.wait_ready();
-        assert!(eventually(Duration::from_secs(2), || d.running_len() == 1));
+        assert!(eventually(PATIENCE, || d.running_len() == 1));
         sh
     }
 
@@ -538,12 +526,12 @@ fn ctrl_z_then_fg_hands_the_terminal_back() {
     assert!(!passed.exists(), "a stopped job ran on");
     assert_eq!(d.running_len(), 1, "the queue entry ended while stopped");
     sh.line("fg");
-    assert!(eventually(Duration::from_secs(3), || passed.exists()));
+    assert!(eventually(PATIENCE, || passed.exists()));
     assert_eq!(d.running_len(), 1);
     // The command reads the terminal: without it back, the read would stop it again.
     sh.line("hello");
     sh.pty.wait_for("got-hello");
-    assert!(eventually(Duration::from_secs(3), || d.running_len() == 0));
+    assert!(eventually(PATIENCE, || d.running_len() == 0));
     sh.line("echo do\"\"ne-$?");
     sh.pty.wait_for("done-0");
 }
@@ -578,7 +566,7 @@ fn ctrl_z_then_bg_runs_on_in_the_background() {
     sh.pty.wait_for("again");
     std::fs::write(&end, "").unwrap();
     sh.pty.wait_for("finished");
-    assert!(eventually(Duration::from_secs(3), || d.running_len() == 0));
+    assert!(eventually(PATIENCE, || d.running_len() == 0));
     // The shell kept the terminal throughout; `wait` collects the job's exit code.
     sh.line("wait; echo do\"\"ne-$?");
     sh.pty.wait_for("done-0");

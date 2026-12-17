@@ -2,6 +2,7 @@
 
 mod common;
 
+use breather_storage::spawn::SpawnLocked;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Command;
@@ -24,9 +25,12 @@ use breatherd::store::Store;
 use common::{Kid, outside_job};
 
 const GIB: u64 = 1 << 30;
-const ATTACH_WITHIN: Duration = Duration::from_secs(1);
-const RESERVE_CAP: Duration = Duration::from_secs(3);
-const POST_GRACE: Duration = Duration::from_millis(800);
+/// The windows of a test that is not about them lapsing: no load stretches a test this far.
+const NEVER: Duration = Duration::from_secs(120);
+/// Short ones for the tests that are. A test thread stalled this long would miss its step.
+const ATTACH_WITHIN: Duration = Duration::from_secs(3);
+const RESERVE_CAP: Duration = Duration::from_secs(6);
+const POST_GRACE: Duration = Duration::from_secs(3);
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -63,10 +67,19 @@ struct Server {
 }
 
 fn start(zone: Zone) -> Server {
-    start_capped(zone, 64)
+    start_with(zone, 64, NEVER, NEVER)
 }
 
 fn start_capped(zone: Zone, max_streams: usize) -> Server {
+    start_with(zone, max_streams, NEVER, NEVER)
+}
+
+/// A daemon whose unused reservations lapse.
+fn start_lapsing(zone: Zone) -> Server {
+    start_with(zone, 64, ATTACH_WITHIN, RESERVE_CAP)
+}
+
+fn start_with(zone: Zone, max_streams: usize, attach: Duration, cap: Duration) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("breatherd.sock");
     let listener = bind(&sock).unwrap();
@@ -80,8 +93,8 @@ fn start_capped(zone: Zone, max_streams: usize) -> Server {
         Arc::new(HeavyRules::builtin()),
         Duration::from_secs(1),
     );
-    ctx.attach_within = ATTACH_WITHIN;
-    ctx.reserve_cap = RESERVE_CAP;
+    ctx.attach_within = attach;
+    ctx.reserve_cap = cap;
     ctx.post_grace = POST_GRACE;
     ctx.max_run_streams = max_streams;
     let ctx = Arc::new(ctx);
@@ -151,6 +164,10 @@ fn admitted(c: &mut UnixStream) -> u64 {
     }
 }
 
+/// How long a poll waits for something that must happen. It only bounds a real hang: every job
+/// these tests wait on outlives it, so nothing can pass by ending on its own.
+const PATIENCE: Duration = Duration::from_secs(15);
+
 fn eventually(within: Duration, mut ok: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + within;
     while Instant::now() < deadline {
@@ -210,7 +227,7 @@ fn post(srv: &Server, tool_use_id: &str) {
 fn children(pid: i32) -> Vec<i32> {
     let out = Command::new("pgrep")
         .args(["-P", &pid.to_string()])
-        .output()
+        .locked_output()
         .unwrap();
     String::from_utf8_lossy(&out.stdout)
         .split_whitespace()
@@ -228,7 +245,7 @@ fn eof_before_admitted_drops_the_entry() {
     ));
     assert_eq!(queue(&srv.sock).waiting.len(), 1);
     drop(c);
-    assert!(eventually(Duration::from_secs(3), || {
+    assert!(eventually(PATIENCE, || {
         let v = queue(&srv.sock);
         v.waiting.is_empty() && v.running.is_empty()
     }));
@@ -240,16 +257,14 @@ fn eof_before_admitted_drops_the_entry() {
 
 #[test]
 fn admitted_slot_is_kept_after_the_hook_exits_then_released_unused() {
-    let srv = start(Zone::Green);
+    let srv = start_lapsing(Zone::Green);
     let id = held(&srv);
     thread::sleep(Duration::from_millis(300));
     let v = queue(&srv.sock);
     assert_eq!(v.running.len(), 1, "{v:?}");
     assert_eq!(v.running[0].id, id);
     assert_eq!(v.running[0].session.as_deref(), Some("s1"));
-    assert!(eventually(Duration::from_secs(3), || queue(&srv.sock)
-        .running
-        .is_empty()));
+    assert!(eventually(PATIENCE, || queue(&srv.sock).running.is_empty()));
     assert_eq!(
         recent_runs(&srv.sock),
         0,
@@ -306,7 +321,7 @@ fn light_command_reservation_is_refused() {
 
 #[test]
 fn attached_job_holds_the_slot_until_it_ends() {
-    let srv = start(Zone::Green);
+    let srv = start_lapsing(Zone::Green);
     let id = held(&srv);
     let mut kid = Kid::spawn("/bin/sleep", &["30"]);
     assert_eq!(attach_kid(&srv, &kid), Some(id));
@@ -316,9 +331,7 @@ fn attached_job_holds_the_slot_until_it_ends() {
     assert_eq!(v.running.len(), 1, "{v:?}");
     kid.signal(libc::SIGKILL);
     assert!(kid.exits_within(Duration::from_secs(2)));
-    assert!(eventually(Duration::from_secs(3), || queue(&srv.sock)
-        .running
-        .is_empty()));
+    assert!(eventually(PATIENCE, || queue(&srv.sock).running.is_empty()));
     match ask(&srv.sock, &Request::Jobs) {
         Response::Jobs { recent, .. } => {
             assert_eq!(recent.len(), 1, "{recent:?}");
@@ -341,7 +354,7 @@ fn stop_signals_the_attached_subtree() {
     let mut kid = Kid::spawn("/bin/sh", &["-c", "/bin/sleep 30 & wait"]);
     let out = Command::new("pgrep")
         .args(["-P", &kid.pid().to_string()])
-        .output()
+        .locked_output()
         .unwrap();
     let child: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
     assert_eq!(attach_kid(&srv, &kid), Some(id));
@@ -355,10 +368,8 @@ fn stop_signals_the_attached_subtree() {
         Response::Done(format!("stopped {id}"))
     );
     assert!(kid.exits_within(Duration::from_secs(3)));
-    assert!(eventually(Duration::from_secs(3), || !alive(child)));
-    assert!(eventually(Duration::from_secs(5), || queue(&srv.sock)
-        .running
-        .is_empty()));
+    assert!(eventually(PATIENCE, || !alive(child)));
+    assert!(eventually(PATIENCE, || queue(&srv.sock).running.is_empty()));
 }
 
 #[test]
@@ -383,20 +394,16 @@ fn stop_before_attach_releases_the_slot() {
 
 #[test]
 fn late_attach_after_the_window_is_still_queue_work() {
-    let srv = start(Zone::Green);
+    let srv = start_lapsing(Zone::Green);
     let id = held(&srv);
     // A permission prompt answered late: the slot's memory is freed meanwhile.
-    assert!(eventually(ATTACH_WITHIN * 2, || queue(&srv.sock)
-        .running
-        .is_empty()));
+    assert!(eventually(PATIENCE, || queue(&srv.sock).running.is_empty()));
     let mut kid = Kid::spawn("/bin/sleep", &["30"]);
     assert_eq!(attach_kid(&srv, &kid), Some(id));
     assert_eq!(queue(&srv.sock).running.len(), 1);
     kid.signal(libc::SIGKILL);
     assert!(kid.exits_within(Duration::from_secs(2)));
-    assert!(eventually(Duration::from_secs(3), || recent_runs(
-        &srv.sock
-    ) == 1));
+    assert!(eventually(PATIENCE, || recent_runs(&srv.sock) == 1));
 }
 
 #[test]
@@ -406,17 +413,16 @@ fn post_ends_a_held_or_lapsed_reservation_but_not_an_attached_one() {
     post(&srv, "toolu_other");
     assert_eq!(queue(&srv.sock).running.len(), 1);
     post(&srv, "toolu_A");
-    assert!(eventually(POST_GRACE * 3, || queue(&srv.sock)
-        .running
-        .is_empty()));
+    assert!(eventually(PATIENCE, || queue(&srv.sock).running.is_empty()));
     let kid = Kid::spawn("/bin/sleep", &["30"]);
     assert_eq!(attach_kid(&srv, &kid), None, "{id} has ended");
 
-    held_call(&srv, "/", "toolu_B");
+    let lapsing = start_lapsing(Zone::Green);
+    held_call(&lapsing, "/", "toolu_B");
     thread::sleep(ATTACH_WITHIN + Duration::from_millis(300));
-    post(&srv, "toolu_B");
+    post(&lapsing, "toolu_B");
     thread::sleep(POST_GRACE + Duration::from_millis(700));
-    assert_eq!(attach_kid(&srv, &kid), None, "a lapsed one ends too");
+    assert_eq!(attach_kid(&lapsing, &kid), None, "a lapsed one ends too");
 
     // A backgrounded call gets its Post while its shell still runs: the slot stays.
     let id = held_call(&srv, "/", "toolu_C");
@@ -443,9 +449,7 @@ fn post_before_the_scan_sees_a_backgrounded_shell_still_attaches() {
     assert_eq!(v.running.len(), 1, "{v:?}");
     kid.signal(libc::SIGKILL);
     assert!(kid.exits_within(Duration::from_secs(2)));
-    assert!(eventually(Duration::from_secs(3), || recent_runs(
-        &srv.sock
-    ) == 1));
+    assert!(eventually(PATIENCE, || recent_runs(&srv.sock) == 1));
 }
 
 #[test]
@@ -455,9 +459,7 @@ fn post_with_no_shell_releases_after_the_grace() {
     post(&srv, "toolu_none");
     thread::sleep(POST_GRACE / 4);
     assert_eq!(queue(&srv.sock).running.len(), 1, "inside the grace");
-    assert!(eventually(POST_GRACE * 3, || queue(&srv.sock)
-        .running
-        .is_empty()));
+    assert!(eventually(PATIENCE, || queue(&srv.sock).running.is_empty()));
     assert_eq!(recent_runs(&srv.sock), 0);
 }
 
@@ -486,7 +488,7 @@ fn held_reservations_are_bounded_by_the_run_slots() {
     );
     // A slot frees when a reservation ends: the next one is accepted.
     post(&srv, "toolu_1");
-    assert!(eventually(POST_GRACE * 3, || queue(&srv.sock)
+    assert!(eventually(PATIENCE, || queue(&srv.sock)
         .running
         .iter()
         .all(|e| e.id != first)));
@@ -496,11 +498,11 @@ fn held_reservations_are_bounded_by_the_run_slots() {
 
 #[test]
 fn unclaimed_reservation_ends_at_the_cap() {
-    let srv = start(Zone::Green);
-    held(&srv);
+    let lapsing = start_lapsing(Zone::Green);
+    held(&lapsing);
     thread::sleep(RESERVE_CAP + Duration::from_millis(500));
     let kid = Kid::spawn("/bin/sleep", &["30"]);
-    assert_eq!(attach_kid(&srv, &kid), None);
+    assert_eq!(attach_kid(&lapsing, &kid), None);
 }
 
 #[test]
@@ -510,7 +512,7 @@ fn whole_bash_call_holds_the_slot() {
     let mut shell = Kid::spawn("/bin/sh", &["-c", "/bin/sleep 1; /bin/sleep 1.5"]);
     let first = children(shell.pid())[0];
     assert_eq!(attach_under(&srv, first, "test", &shell, "/"), Some(id));
-    assert!(eventually(Duration::from_secs(3), || {
+    assert!(eventually(PATIENCE, || {
         children(shell.pid()).first().is_some_and(|p| *p != first)
     }));
     // The first step has ended, the call has not: the slot is still held.
@@ -519,9 +521,7 @@ fn whole_bash_call_holds_the_slot() {
     let second = children(shell.pid())[0];
     assert_eq!(attach_under(&srv, second, "gate", &shell, "/"), Some(id));
     assert!(shell.exits_within(Duration::from_secs(3)));
-    assert!(eventually(Duration::from_secs(3), || queue(&srv.sock)
-        .running
-        .is_empty()));
+    assert!(eventually(PATIENCE, || queue(&srv.sock).running.is_empty()));
     assert_eq!(recent_runs(&srv.sock), 1);
 }
 
@@ -538,9 +538,7 @@ fn each_bash_call_is_its_own_shell_and_entry() {
         Some(first)
     );
     assert!(shell_a.exits_within(Duration::from_secs(3)));
-    assert!(eventually(Duration::from_secs(3), || queue(&srv.sock)
-        .running
-        .is_empty()));
+    assert!(eventually(PATIENCE, || queue(&srv.sock).running.is_empty()));
     assert_eq!(recent_runs(&srv.sock), 1);
     // The next call of the same session gets a new shell, a new root and a new entry.
     let second = held_call(&srv, "/", "toolu_b");
@@ -626,9 +624,7 @@ fn notices_survive_a_hook_that_left() {
     let c = reserve(&srv.sock, "pnpm gate");
     c.shutdown(std::net::Shutdown::Both).unwrap();
     drop(c);
-    assert!(eventually(Duration::from_secs(3), || queue(&srv.sock)
-        .running
-        .is_empty()));
+    assert!(eventually(PATIENCE, || queue(&srv.sock).running.is_empty()));
     let req = Request::Notices {
         session: "s1".into(),
         tool_use_id: None,

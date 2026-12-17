@@ -2,7 +2,7 @@
 
 pub use breather_proto::storage::{
     Action, Category, CategoryEntry, CategoryKind, Outcome, Report, RunKind, Skip, StepKind,
-    StepResult, WorktreeRow,
+    StepResult, Unit, WorktreeRow,
 };
 
 use crate::facts::Facts;

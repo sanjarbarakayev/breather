@@ -242,6 +242,24 @@ fn a_checkout_at_or_above_home_keeps_its_build_folders() {
 }
 
 #[test]
+fn an_unreadable_home_keeps_build_folders_and_caches() {
+    let lab = lab();
+    let modules = node_modules(&lab);
+    let cache = lab.fx.main.join("node_modules/.vite");
+    write(&cache.join("deps/a.js"), "x");
+    super::tests::age(&cache);
+    let mut env = lab.env();
+    env.home = lab.fx.root.join("no-such-home");
+
+    assert_eq!(
+        skips(&env, CategoryKind::BuildOutput, &[&modules]),
+        [Some(Skip::NotAllowed)]
+    );
+    clean(&env, false);
+    assert!(cache.exists() && modules.exists());
+}
+
+#[test]
 fn a_checkout_at_home_keeps_its_build_caches() {
     let lab = lab();
     let cache = lab.fx.main.join("node_modules/.vite");

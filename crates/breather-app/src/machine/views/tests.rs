@@ -163,7 +163,9 @@ impl Rig {
     }
 
     fn wait(&self, cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) {
-        for _ in 0..1000 {
+        // Returns as soon as `done`; the deadline only bounds a real hang.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
             cx.run_until_parked();
             if done(cx) {
                 return;

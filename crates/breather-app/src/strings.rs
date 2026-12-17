@@ -339,6 +339,8 @@ follow {
     CAT_BUILD => "Build papkalari", "Build folders";
     STEP_PNPM => "pnpm store prune", "pnpm store prune";
     STEP_BUILD => "build papkalari", "build folders";
+    STEP_RUST => "Rust target", "Rust target";
+    STEP_RUST_CAP => "Rust target profili", "Rust target profile";
     CAT_UV => "uv keşi", "uv cache";
     CAT_PLAYWRIGHT => "Playwright brauzerlari", "Playwright browsers";
     CAT_STREMIO => "Stremio keşi", "Stremio cache";
@@ -554,8 +556,13 @@ pub fn skip(s: &breather_proto::storage::Skip) -> String {
         | S::RemoveFailed
         | S::NestedRepo
         | S::Unreadable
+        | S::Stopped
         | S::Recent
-        | S::Stopped => disk_actions::removal_skip(s)
+        | S::BuildRunning
+        | S::JobRunning
+        | S::JobsUnreadable
+        | S::RecentlyBuilt
+        | S::AwaitingApproval => disk_actions::removal_skip(s)
             .unwrap_or_default()
             .to_string(),
     }
@@ -735,6 +742,8 @@ pub(crate) const DISK_ALL: &[&str] = &[
     uz::CAT_BUILD,
     uz::STEP_PNPM,
     uz::STEP_BUILD,
+    uz::STEP_RUST,
+    uz::STEP_RUST_CAP,
     uz::CAT_UV,
     uz::CAT_PLAYWRIGHT,
     uz::CAT_STREMIO,

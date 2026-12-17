@@ -252,7 +252,7 @@ mod tests {
         let many = StorageVerb::Remove {
             kind: breather_proto::storage::CategoryKind::LibraryCaches,
             paths: vec!["/a".into(), "/b".into()],
-            bulk: false,
+            bulk: true,
         };
         assert_eq!(job_name(&many), "removing 2 folders");
     }

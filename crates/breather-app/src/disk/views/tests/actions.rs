@@ -63,6 +63,7 @@ fn step(kind: StepKind, freed: Option<i64>, skipped: Option<Skip>) -> StepResult
         skipped,
         paths: vec![],
         entry: None,
+        units: Vec::new(),
     }
 }
 
@@ -244,6 +245,25 @@ fn each_cache_says_what_the_last_cleanup_did_for_it(cx: &mut TestAppContext) {
     assert!(!app.shows(cx, &format!("{at} cleanup left it alone")));
 }
 
+#[gpui_kit::test]
+fn the_build_folders_line_counts_the_rust_trim_too(cx: &mut TestAppContext) {
+    let clean = run(
+        RunKind::Clean,
+        3_600_000,
+        vec![
+            step(StepKind::BuildCaches, Some(0), None),
+            step(StepKind::RustTrim, Some(120 * MB), None),
+        ],
+    );
+    let rig = with(categories(vec![]), vec![clean]);
+    let app = open(cx, &rig);
+    let at = when(NOW - 3_600_000, NOW);
+    let at = at.strip_prefix("today ").unwrap_or(&at).to_string();
+    rig.wait(cx, |cx| {
+        app.shows(cx, &format!("{at} cleanup: 120 MB freed"))
+    });
+}
+
 /// Opens the Build folders page.
 fn open_build(cx: &mut TestAppContext, rig: &Rig) -> super::App {
     let app = open(cx, rig);
@@ -307,6 +327,7 @@ fn the_bulk_confirm_states_what_it_sends_up_to_the_cap(cx: &mut TestAppContext) 
     };
     assert!(*bulk, "the daemon re-checks the age of a bulk removal");
     assert_eq!(*kind, CategoryKind::BuildOutput);
+    assert!(*bulk, "the daemon re-checks age only for a bulk removal");
     let want: Vec<String> = largest.iter().map(|e| e.path.clone()).collect();
     assert_eq!(*paths, want);
 }

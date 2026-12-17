@@ -7,6 +7,8 @@ use super::{
     Category, CategoryEntry, Outcome, Reason, Report, RunKind, RunOrigin, StepResult, WorktreeRow,
 };
 
+/// Units a stored report keeps, all steps together; an approval covers only what was kept and so shown.
+const UNITS_MAX: usize = 2000;
 /// Entries a stored category keeps, largest first; the rest are counted in `entries_more`.
 pub const ENTRIES_MAX: usize = 50;
 const NAMES: usize = 5;
@@ -59,6 +61,7 @@ impl ReportSummary {
                 .map(|s| StepResult {
                     detail: cut(&s.detail, DETAIL),
                     paths: Vec::new(),
+                    units: Vec::new(),
                     entry: s.entry.as_ref().map(bounded_entry),
                     ..s.clone()
                 })
@@ -82,6 +85,7 @@ impl ReportSummary {
 impl Report {
     /// The report as stored and sent: lists cut to what is shown, counts kept.
     pub fn bounded(&self) -> Report {
+        let mut units_left = UNITS_MAX;
         Report {
             steps: self
                 .steps
@@ -89,6 +93,11 @@ impl Report {
                 .map(|s| StepResult {
                     detail: cut(&s.detail, DETAIL),
                     paths: s.paths.iter().take(PATHS).cloned().collect(),
+                    units: {
+                        let kept: Vec<_> = s.units.iter().take(units_left).cloned().collect();
+                        units_left -= kept.len();
+                        kept
+                    },
                     entry: s.entry.as_ref().map(bounded_entry),
                     ..s.clone()
                 })

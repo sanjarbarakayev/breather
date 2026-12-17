@@ -1,14 +1,162 @@
 use std::path::{Path, PathBuf};
 
-use super::tests::{GB, lab};
+use super::tests::{GB, Lab, lab};
 use super::tests_entries::with_app;
 use super::*;
 use crate::facts::tests::{git, write};
 use crate::report::{CategoryKind, Skip, StepKind};
+use crate::tools::Tool;
 
 fn run(env: &Env, kind: CategoryKind, paths: &[&Path]) -> Report {
     let paths: Vec<PathBuf> = paths.iter().map(|p| p.to_path_buf()).collect();
     remove(env, kind, &paths, false).expect("a remove report")
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+/// The clock is moved 30 days ahead, so everything already on disk counts as old.
+fn in_30_days(env: &mut Env) -> i64 {
+    let now = crate::facts::now_ms() + 30 * DAY_MS;
+    env.clock = Box::new(move || now);
+    now
+}
+
+/// Writes `path` as of the day before `now`.
+fn touch_at(path: &Path, now: i64) {
+    write(path, "new");
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis((now - DAY_MS) as u64);
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(at).unwrap();
+}
+
+fn bulk(env: &Env, kind: CategoryKind, path: &Path) -> Option<Skip> {
+    let r = remove(env, kind, &[path.to_path_buf()], true).unwrap();
+    r.steps[0].skipped.clone()
+}
+
+#[test]
+fn a_bulk_removal_skips_a_cache_touched_since_the_scan() {
+    let lab = lab();
+    let mut env = lab.env();
+    let used = cache(&env, "used");
+    let idle = cache(&env, "idle");
+    let now = in_30_days(&mut env);
+    touch_at(&used.join("blob"), now);
+
+    assert_eq!(
+        bulk(&env, CategoryKind::LibraryCaches, &used),
+        Some(Skip::Recent)
+    );
+    assert!(used.join("blob").exists());
+    assert_eq!(bulk(&env, CategoryKind::LibraryCaches, &idle), None);
+    assert!(!idle.exists());
+    // One folder picked by hand goes whatever its age.
+    assert_eq!(
+        run(&env, CategoryKind::LibraryCaches, &[&used]).steps[0].skipped,
+        None
+    );
+}
+
+#[test]
+fn a_bulk_removal_skips_build_output_of_a_repo_touched_since_the_scan() {
+    let lab = lab();
+    let mut env = lab.env();
+    let modules = lab.fx.main.join("node_modules");
+    write(&modules.join("a.js"), "x");
+    let now = in_30_days(&mut env);
+    touch_at(&lab.fx.main.join("notes.txt"), now);
+
+    assert_eq!(
+        bulk(&env, CategoryKind::BuildOutput, &modules),
+        Some(Skip::Recent)
+    );
+    assert!(modules.exists());
+
+    std::fs::remove_file(lab.fx.main.join("notes.txt")).unwrap();
+    assert_eq!(bulk(&env, CategoryKind::BuildOutput, &modules), None);
+    assert!(!modules.exists());
+}
+
+/// A git that runs `hook` when the age check reads the last commit.
+fn git_hooked_on_the_age_check(lab: &Lab, hook: &str) {
+    let real = crate::tools::Tools::resolve();
+    let real = real.path(Tool::Git).unwrap().display().to_string();
+    lab.fake(
+        "git",
+        &format!("case \" $* \" in *' log -1 '*) {hook} ;; esac\nexec '{real}' \"$@\""),
+    );
+}
+
+/// `node_modules` of a repo nothing touched for 30 days.
+fn idle_modules(lab: &Lab) -> (Env, PathBuf) {
+    let mut env = lab.env();
+    let modules = lab.fx.main.join("node_modules");
+    write(&modules.join("a.js"), "x");
+    in_30_days(&mut env);
+    (env, modules)
+}
+
+#[test]
+fn a_process_that_starts_during_the_age_check_keeps_the_folder() {
+    let lab = lab();
+    let procs = lab.fx.root.join("procs");
+    let busy = lab.fx.root.join("procs-busy");
+    lab.set_procs(&[&lab.fx.main]);
+    std::fs::copy(&procs, &busy).unwrap();
+    lab.set_procs(&[]);
+    // Starts during the final check's age read: the second one.
+    let seen = lab.fx.root.join("age-reads");
+    git_hooked_on_the_age_check(
+        &lab,
+        &format!(
+            "echo x >>'{seen}'; [ $(wc -l <'{seen}') -eq 2 ] && cp '{}' '{}'",
+            busy.display(),
+            procs.display(),
+            seen = seen.display()
+        ),
+    );
+    let (env, modules) = idle_modules(&lab);
+
+    assert_eq!(
+        bulk(&env, CategoryKind::BuildOutput, &modules),
+        Some(Skip::InUse)
+    );
+    assert!(modules.exists());
+}
+
+#[test]
+fn a_bulk_removal_keeps_a_folder_whose_age_cannot_be_read() {
+    let lab = lab();
+    git_hooked_on_the_age_check(&lab, "exit 1");
+    let (env, modules) = idle_modules(&lab);
+
+    assert_eq!(
+        bulk(&env, CategoryKind::BuildOutput, &modules),
+        Some(Skip::Recent)
+    );
+    assert!(modules.exists());
+}
+
+#[test]
+fn a_folder_swapped_during_the_final_check_is_left_alone() {
+    let lab = lab();
+    let mut env = lab.env();
+    let dir = cache(&env, "swapped");
+    let (checked, moved) = (dir.clone(), lab.fx.root.join("moved"));
+    // Each check asks `stopped` twice: the fourth call ends the final one.
+    let calls = std::cell::Cell::new(0);
+    env.stopped = Box::new(move || {
+        calls.set(calls.get() + 1);
+        if calls.get() == 4 {
+            std::fs::rename(&checked, &moved).unwrap();
+            write(&checked.join("keep"), "mine");
+        }
+        false
+    });
+
+    let r = run(&env, CategoryKind::LibraryCaches, &[&dir]);
+    assert_eq!(r.steps[0].skipped, Some(Skip::RemoveFailed));
+    assert!(dir.join("keep").exists());
 }
 
 /// The one step's skip; the path is left in place whenever it is refused.
@@ -215,69 +363,4 @@ fn refuses_too_many_paths_and_other_kinds_whole() {
         RemoveError::Kind(CategoryKind::PnpmStore)
     );
     assert!(keep.exists());
-}
-
-const DAY_MS: i64 = 86_400_000;
-
-/// The clock is moved 30 days ahead, so everything already on disk counts as old.
-fn in_30_days(env: &mut Env) -> i64 {
-    let now = crate::facts::now_ms() + 30 * DAY_MS;
-    env.clock = Box::new(move || now);
-    now
-}
-
-/// Writes `path` as of the day before `now`.
-fn touch_at(path: &Path, now: i64) {
-    write(path, "new");
-    let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis((now - DAY_MS) as u64);
-    let file = std::fs::File::options().write(true).open(path).unwrap();
-    file.set_modified(at).unwrap();
-}
-
-fn bulk(env: &Env, kind: CategoryKind, path: &Path) -> Option<Skip> {
-    let r = remove(env, kind, &[path.to_path_buf()], true).unwrap();
-    r.steps[0].skipped.clone()
-}
-
-#[test]
-fn a_bulk_removal_skips_a_cache_touched_since_the_scan() {
-    let lab = lab();
-    let mut env = lab.env();
-    let used = cache(&env, "used");
-    let idle = cache(&env, "idle");
-    let now = in_30_days(&mut env);
-    touch_at(&used.join("blob"), now);
-
-    assert_eq!(
-        bulk(&env, CategoryKind::LibraryCaches, &used),
-        Some(Skip::Recent)
-    );
-    assert!(used.join("blob").exists());
-    assert_eq!(bulk(&env, CategoryKind::LibraryCaches, &idle), None);
-    assert!(!idle.exists());
-    // One folder picked by hand goes whatever its age.
-    assert_eq!(
-        run(&env, CategoryKind::LibraryCaches, &[&used]).steps[0].skipped,
-        None
-    );
-}
-
-#[test]
-fn a_bulk_removal_skips_build_output_of_a_repo_touched_since_the_scan() {
-    let lab = lab();
-    let mut env = lab.env();
-    let modules = lab.fx.main.join("node_modules");
-    write(&modules.join("a.js"), "x");
-    let now = in_30_days(&mut env);
-    touch_at(&lab.fx.main.join("notes.txt"), now);
-
-    assert_eq!(
-        bulk(&env, CategoryKind::BuildOutput, &modules),
-        Some(Skip::Recent)
-    );
-    assert!(modules.exists());
-
-    std::fs::remove_file(lab.fx.main.join("notes.txt")).unwrap();
-    assert_eq!(bulk(&env, CategoryKind::BuildOutput, &modules), None);
-    assert!(!modules.exists());
 }

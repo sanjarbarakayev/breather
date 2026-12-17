@@ -171,6 +171,8 @@ pub fn collect_with(
         }),
     };
 
+    // One status call for both counts. The flags override repo config
+    // (`status.showUntrackedFiles`, `submodule.*.ignore`); `-uall` lists each path.
     let status = t.step("status", || read_status(&git, wt));
     let uncommitted = match &status {
         Some(o) => t.step("untracked", || count_uncommitted(o, wt, &main)),
@@ -275,8 +277,6 @@ pub(crate) fn is_worktree_top(git: &Git, repo: &Path, wt: &Path) -> bool {
         })
 }
 
-/// One status call for both counts. The flags override repo config
-/// (`status.showUntrackedFiles`, `submodule.*.ignore`); `-uall` lists each path.
 fn read_status(git: &Git, wt: &Path) -> Option<Vec<u8>> {
     git.raw(
         wt,
@@ -292,13 +292,12 @@ fn read_status(git: &Git, wt: &Path) -> Option<Vec<u8>> {
 }
 
 fn read_last_commit(git: &Git, wt: &Path) -> Option<i64> {
-    git.out(wt, &["log", "-1", "--format=%ct", "HEAD"])
-        .and_then(|o| o.trim().parse::<i64>().ok())
-        .map(|s| s * 1000)
+    let out = git.out(wt, &["log", "-1", "--format=%ct", "HEAD"])?;
+    out.trim().parse::<i64>().ok().map(|s| s * 1000)
 }
 
-/// Folders the newest-file walk leaves out. A main checkout's nested worktrees
-/// (`.claude/worktrees/*`) have rows of their own.
+/// Folders whose files are not activity: rebuildable ones, and in a main checkout the
+/// nested worktrees (`.claude/worktrees/*`), which have rows of their own.
 fn activity_skip(
     git: &Git,
     repo: &Path,

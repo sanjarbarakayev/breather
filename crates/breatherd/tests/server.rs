@@ -18,6 +18,11 @@ use breatherd::state::State;
 use breatherd::storage::Storage;
 use breatherd::store::{SampleTable, Store};
 
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../testing/fake_script.rs"
+));
+
 fn sample(ts_ms: i64) -> Sample {
     Sample {
         ts_ms,
@@ -310,12 +315,10 @@ fn zones_request_reads_one_minute_rows() {
 }
 
 fn fake_breather(dir: &tempfile::TempDir, body: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let breather = bin.join("breather");
-    std::fs::write(&breather, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&breather, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fake_script(&breather, body);
     bin
 }
 
@@ -350,12 +353,8 @@ fn storage_run_spawns_one_at_a_time() {
         matches!(&early, Response::Error(m) if m.contains("breather storage reviewed")),
         "{early:?}"
     );
-    ask(
-        &sock,
-        &Request::StorageReviewed {
-            reviewed: Some(true),
-        },
-    );
+    let at = store_dry_run(&sock, 1000, &[]);
+    review(&sock, Some(true), Some(at)).unwrap();
     assert!(matches!(run(StorageVerb::Clean), Response::Done(_)));
     let second = run(StorageVerb::Scan);
     assert!(
@@ -651,33 +650,117 @@ fn request_over_the_cap_is_told_busy() {
     drop(held);
 }
 
+/// Stores a dry run that listed these paths, finished `age_ms` ago; returns its time.
+fn store_dry_run(sock: &PathBuf, age_ms: i64, paths: &[&str]) -> i64 {
+    use breather_proto::storage::{Report, RunKind, Skip, StepKind, StepResult, Unit};
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        - age_ms;
+    let report = Report {
+        kind: RunKind::DryRun,
+        started_ms: at - 1,
+        finished_ms: at,
+        free_before: None,
+        free_after: None,
+        steps: vec![StepResult {
+            kind: StepKind::RustTrim,
+            freed_measured: None,
+            detail: String::new(),
+            skipped: Some(Skip::DryRun),
+            paths: paths.iter().map(|p| (*p).into()).collect(),
+            entry: None,
+            units: paths.iter().map(|p| unit(p)).collect::<Vec<Unit>>(),
+        }],
+        worktrees: vec![],
+        categories: vec![],
+        log: vec![],
+    };
+    ask(sock, &Request::StorageWrite(report));
+    at
+}
+
+fn unit(path: &str) -> breather_proto::storage::Unit {
+    breather_proto::storage::Unit {
+        path: path.into(),
+        dev: 1,
+        ino: path.len() as u64,
+    }
+}
+
+/// `(reviewed, approved paths, pending dry run)`, or the daemon's refusal.
+type Reviewed = Result<(bool, Vec<String>, Option<i64>), String>;
+
+fn review(sock: &PathBuf, reviewed: Option<bool>, dry_run_ms: Option<i64>) -> Reviewed {
+    let req = Request::StorageReviewed {
+        reviewed,
+        dry_run_ms,
+    };
+    match ask(sock, &req) {
+        Response::StorageReviewed {
+            reviewed,
+            approved,
+            pending,
+        } => Ok((
+            reviewed,
+            approved.into_iter().map(|u| u.path).collect(),
+            pending.map(|p| p.dry_run_ms),
+        )),
+        Response::Error(e) => Err(e),
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
-fn storage_reviewed_is_off_until_set() {
+fn storage_reviewed_needs_a_named_recent_dry_run() {
     let dir = tempfile::tempdir().unwrap();
     let sock = start(&dir, false);
-    let reviewed = |reviewed| ask(&sock, &Request::StorageReviewed { reviewed });
-    assert_eq!(
-        reviewed(None),
-        Response::StorageReviewed { reviewed: false }
+    let off = Ok((false, vec![], None));
+    assert_eq!(review(&sock, None, None), off);
+    assert!(review(&sock, Some(true), None).is_err());
+
+    let week = 7 * 86_400_000;
+    let old = store_dry_run(&sock, week + 60_000, &["/r/a"]);
+    assert!(review(&sock, Some(true), Some(old)).is_err(), "too old");
+    assert_eq!(review(&sock, None, None), off);
+
+    let at = store_dry_run(&sock, 1000, &["/r/a"]);
+    assert_eq!(review(&sock, None, None), Ok((false, vec![], Some(at))));
+    assert!(
+        review(&sock, Some(true), Some(at - 1)).is_err(),
+        "not the one read"
     );
     assert_eq!(
-        reviewed(Some(true)),
-        Response::StorageReviewed { reviewed: true }
-    );
-    assert_eq!(reviewed(None), Response::StorageReviewed { reviewed: true });
-    assert_eq!(
-        reviewed(Some(false)),
-        Response::StorageReviewed { reviewed: false }
+        review(&sock, Some(true), Some(at)),
+        Ok((true, vec!["/r/a".into()], Some(at)))
     );
 }
 
 #[test]
-fn storage_auto_is_off_until_turned_on() {
+fn an_approval_is_the_units_of_the_dry_run_that_was_read() {
     let dir = tempfile::tempdir().unwrap();
     let sock = start(&dir, false);
-    let auto = |enabled| ask(&sock, &Request::StorageAuto { enabled });
-    assert_eq!(auto(None), Response::StorageAuto { enabled: false });
-    assert_eq!(auto(Some(true)), Response::StorageAuto { enabled: true });
-    assert_eq!(auto(None), Response::StorageAuto { enabled: true });
-    assert_eq!(auto(Some(false)), Response::StorageAuto { enabled: false });
+    let first = store_dry_run(&sock, 5000, &["/r/a", "/r/b"]);
+    review(&sock, Some(true), Some(first)).unwrap();
+
+    // A later dry run changes nothing until it is read and confirmed.
+    let second = store_dry_run(&sock, 1000, &["/r/c"]);
+    let (_, approved, pending) = review(&sock, None, None).unwrap();
+    assert_eq!(
+        (approved, pending),
+        (vec!["/r/a".into(), "/r/b".into()], Some(second))
+    );
+    // The one read earlier is no longer the newest: it cannot be confirmed again.
+    assert!(review(&sock, Some(true), Some(first)).is_err());
+    let (_, approved, _) = review(&sock, Some(true), Some(second)).unwrap();
+    assert_eq!(approved, ["/r/c"]);
+
+    // One that lists nothing keeps what was approved.
+    let empty = store_dry_run(&sock, 10, &[]);
+    let (_, approved, _) = review(&sock, Some(true), Some(empty)).unwrap();
+    assert_eq!(approved, ["/r/c"]);
+
+    let (reviewed, approved, _) = review(&sock, Some(false), None).unwrap();
+    assert!(!reviewed && approved.is_empty());
 }

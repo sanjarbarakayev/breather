@@ -8,6 +8,7 @@ pub mod facts;
 mod pool;
 pub mod report;
 pub mod sessions;
+pub mod spawn;
 pub mod tools;
 pub mod trace;
 pub mod verdict;

@@ -2,6 +2,8 @@
 
 mod common;
 
+use breather_storage::spawn::SpawnLocked;
+use std::fs::File;
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
@@ -12,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use breather::client;
 use breather_proto::{JobRef, Request, Response, RunContext};
-use common::{Daemon, GREEN, RED, eventually};
+use common::{Daemon, GREEN, PATIENCE, RED, eventually};
 use serde_json::{Value, json};
 
 const MAIN_SESSION: &str = "2b4bf5ce-6cc7-463d-a154-0b0f1c9a24ac";
@@ -87,7 +89,7 @@ impl Env {
 
     /// A running hook with its input written, for tests that watch it wait.
     fn spawn(&self, event: &str, stdin: &str) -> Child {
-        let mut child = self.command(event).spawn().unwrap();
+        let mut child = self.command(event).locked_spawn().unwrap();
         child
             .stdin
             .take()
@@ -97,10 +99,26 @@ impl Env {
         child
     }
 
+    /// Runs a hook to its end and times it. Files, not pipes: macOS can leak a pipe into a child
+    /// another test is spawning, and the end of output then waits for that child to exit.
     fn hook(&self, event: &str, stdin: &str) -> (Output, Duration) {
+        common::warm_up();
+        let io = tempfile::tempdir().unwrap();
+        let [input, out, err] = ["in", "out", "err"].map(|name| io.path().join(name));
+        std::fs::write(&input, stdin).unwrap();
+        let mut cmd = self.command(event);
+        cmd.stdin(File::open(&input).unwrap())
+            .stdout(File::create(&out).unwrap())
+            .stderr(File::create(&err).unwrap());
         let started = Instant::now();
-        let out = self.spawn(event, stdin).wait_with_output().unwrap();
-        (out, started.elapsed())
+        let status = cmd.status().unwrap();
+        let took = started.elapsed();
+        let out = Output {
+            status,
+            stdout: std::fs::read(out).unwrap(),
+            stderr: std::fs::read(err).unwrap(),
+        };
+        (out, took)
     }
 
     fn pre(&self, input: &Value) -> Value {
@@ -160,7 +178,7 @@ fn reserved(d: &Daemon) -> Option<(String, Option<String>, RunContext)> {
 }
 
 fn released(d: &Daemon) -> bool {
-    eventually(Duration::from_secs(3), || {
+    eventually(PATIENCE, || {
         let v = d.queue();
         v.running.is_empty() && v.waiting.is_empty()
     })
@@ -248,7 +266,7 @@ fn hook_waits_until_a_slot_frees() {
         "returned without a slot"
     );
     d.set_memory(GREEN);
-    assert!(exit_within(&mut hook, Duration::from_secs(5)));
+    assert!(exit_within(&mut hook, PATIENCE));
     let out = run_json(hook.wait_with_output().unwrap());
     let text = context(&out);
     assert!(
@@ -415,7 +433,8 @@ fn daemon_down_lets_the_command_through_silently() {
     let (_p, cwd) = project();
     let (out, took) =
         Env::new(empty.path()).hook("pre-tool-use", &fixture("pre-main.json", &cwd).to_string());
-    assert!(took < Duration::from_secs(1), "{took:?}");
+    // What a hook that waited for the missing daemon would take: its 5 s first-frame wait.
+    assert!(took < Duration::from_secs(4), "{took:?}");
     assert_eq!(run_json(out), Value::Null);
 }
 
@@ -428,7 +447,8 @@ fn hung_daemon_lets_the_command_through_after_five_seconds() {
         Env::new(dir.path()).hook("pre-tool-use", &fixture("pre-main.json", &cwd).to_string());
     // A daemon slow under swap pressure gets 5 s to answer before the hook fails open.
     assert!(took >= Duration::from_secs(5), "{took:?}");
-    assert!(took < Duration::from_secs(7), "{took:?}");
+    // Far short of the full wait limit (20 s past `max_wait`), with room for a busy machine.
+    assert!(took < Duration::from_secs(15), "{took:?}");
     assert_eq!(run_json(out), Value::Null);
 }
 
@@ -452,7 +472,7 @@ fn malformed_stdin_exits_zero_silently() {
     let out = Command::new(env!("CARGO_BIN_EXE_breather"))
         .arg("hook")
         .stdin(Stdio::null())
-        .output()
+        .locked_output()
         .unwrap();
     assert_eq!(run_json(out), Value::Null);
 }

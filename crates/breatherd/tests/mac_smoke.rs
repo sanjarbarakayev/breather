@@ -1,5 +1,6 @@
 #![cfg(target_os = "macos")]
 
+use breather_storage::spawn::SpawnLocked;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -72,7 +73,7 @@ fn snapshot_survives_process_churn() {
     let start = Instant::now();
     let mut rounds = 0;
     for _ in 0..200 {
-        let mut child = Command::new("sleep").arg("0").spawn().unwrap();
+        let mut child = Command::new("sleep").arg("0").locked_spawn().unwrap();
         let _ = snapshot(now_ms());
         child.wait().unwrap();
         rounds += 1;
@@ -129,7 +130,7 @@ fn wait_for_argv(
 fn reader_sees_argv_change_on_exec() {
     let mut child = Command::new("/bin/sh")
         .args(["-c", "/bin/sleep 0.5; exec /bin/sleep 5"])
-        .spawn()
+        .locked_spawn()
         .unwrap();
     let pid = child.id() as i32;
     let mut reader = ProcReader::new();

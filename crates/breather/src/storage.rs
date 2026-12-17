@@ -4,10 +4,11 @@ pub mod lock;
 pub mod stop;
 mod text;
 
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use breather_proto::storage::{Action, CategoryKind, Report, Skip};
+use breather_proto::storage::{Action, CategoryKind, Pending, Report, Skip, Unit};
 use breather_proto::{Request, Response};
 use breather_storage::clean::{self, Env};
 
@@ -41,7 +42,8 @@ pub enum Cmd {
     },
     /// Record that the user read a dry run: Breather.app then offers a real clean.
     Reviewed {
-        reviewed: bool,
+        /// `None` only shows the state.
+        reviewed: Option<bool>,
     },
 }
 
@@ -117,6 +119,16 @@ pub fn session_cache(sock: &Path) -> Option<PathBuf> {
     sock.parent().map(|h| h.join("storage/session-index.json"))
 }
 
+/// Where breatherd's running jobs work; `None` when it could not say.
+pub fn running_cwds(sock: &Path) -> Option<Vec<PathBuf>> {
+    match client::request(sock, &Request::Jobs) {
+        Ok(Response::Jobs { running, .. }) => {
+            Some(running.into_iter().map(|j| PathBuf::from(j.cwd)).collect())
+        }
+        _ => None,
+    }
+}
+
 /// Reads or sets automatic runs; the answer is the state breatherd now holds.
 fn auto(sock: &Path, enabled: Option<bool>) -> Done {
     match client::request(sock, &Request::StorageAuto { enabled }) {
@@ -128,23 +140,123 @@ fn auto(sock: &Path, enabled: Option<bool>) -> Done {
     }
 }
 
-fn reviewed(sock: &Path, yes: bool) -> Done {
+fn reviewed(sock: &Path, yes: Option<bool>) -> Done {
+    match yes {
+        Some(true) => approve(
+            sock,
+            io::stdin().is_terminal(),
+            &mut io::stdin().lock(),
+            &mut io::stdout(),
+        ),
+        Some(false) => match ask_reviewed(sock, Some(false), None) {
+            Ok(state) => Done::fail(0, state_lines(&state)),
+            Err(done) => done,
+        },
+        None => match ask_reviewed(sock, None, None) {
+            Ok(state) => Done::fail(0, state_lines(&state)),
+            Err(done) => done,
+        },
+    }
+}
+
+/// What breatherd holds about approval.
+struct Approval {
+    reviewed: bool,
+    approved: Vec<Unit>,
+    pending: Option<Pending>,
+}
+
+fn ask_reviewed(sock: &Path, set: Option<bool>, dry_run_ms: Option<i64>) -> Result<Approval, Done> {
     let req = Request::StorageReviewed {
-        reviewed: Some(yes),
+        reviewed: set,
+        dry_run_ms,
     };
     match client::request(sock, &req) {
-        Ok(Response::StorageReviewed { reviewed: true }) => Done::fail(
-            0,
-            "dry run reviewed: yes (Breather.app now offers a real clean)\n".into(),
-        ),
-        Ok(Response::StorageReviewed { reviewed: false }) => Done::fail(
-            0,
-            "dry run reviewed: no (Breather.app offers only dry runs)\n".into(),
-        ),
-        Ok(Response::Error(msg)) => Done::fail(1, format!("breatherd: {msg}\n")),
-        Ok(_) => Done::fail(1, "breatherd: unexpected response\n".into()),
-        Err(ClientError::NotRunning) => Done::fail(2, "breatherd is not running\n".into()),
-        Err(e) => Done::fail(1, format!("breather: {e}\n")),
+        Ok(Response::StorageReviewed {
+            reviewed,
+            approved,
+            pending,
+        }) => Ok(Approval {
+            reviewed,
+            approved,
+            pending,
+        }),
+        Ok(Response::Error(msg)) => Err(Done::fail(1, format!("breatherd: {msg}\n"))),
+        Ok(_) => Err(Done::fail(1, "breatherd: unexpected response\n".into())),
+        Err(ClientError::NotRunning) => Err(Done::fail(2, "breatherd is not running\n".into())),
+        Err(e) => Err(Done::fail(1, format!("breather: {e}\n"))),
+    }
+}
+
+fn state_lines(state: &Approval) -> String {
+    let yes = if state.reviewed { "yes" } else { "no" };
+    let waiting = state.pending.as_ref().map_or(0, |p| {
+        p.units
+            .iter()
+            .filter(|u| !state.approved.contains(u))
+            .count()
+    });
+    format!(
+        "dry run reviewed: {yes}\napproved units: {}\nwaiting for approval: {waiting}\n",
+        state.approved.len()
+    )
+}
+
+/// `reviewed on`: only at a terminal, after showing what the dry run listed and reading
+/// "yes". Breather.app has its own button.
+pub fn approve(
+    sock: &Path,
+    at_terminal: bool,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Done {
+    if !at_terminal {
+        return Done::fail(
+            1,
+            "only the user approves deletion, at their own terminal or in Breather.app\n".into(),
+        );
+    }
+    let pending = match ask_reviewed(sock, None, None) {
+        Ok(Approval {
+            pending: Some(p), ..
+        }) => p,
+        Ok(_) => {
+            return Done::fail(
+                1,
+                "no dry run in the last 7 days: run `breather storage clean --dry-run` first\n"
+                    .into(),
+            );
+        }
+        Err(done) => return done,
+    };
+    let listed = if pending.units.is_empty() {
+        "It names no new units to remove.\n".into()
+    } else {
+        let paths: String = pending
+            .units
+            .iter()
+            .map(|u| format!("  {}\n", u.path))
+            .collect();
+        format!("The cleanup may then remove:\n{paths}")
+    };
+    let also = "Yes also lets real and automatic cleans run: finished worktrees and caches too.\n\
+                An approval of listed paths lasts 7 days from the dry run.\n";
+    let asked = write!(out, "{listed}{also}Type yes to approve: ").and_then(|()| out.flush());
+    let mut answer = String::new();
+    if asked.is_err() || input.read_line(&mut answer).is_err() || answer.trim() != "yes" {
+        return Done::fail(1, "\nnothing changed\n".into());
+    }
+    match ask_reviewed(sock, Some(true), Some(pending.dry_run_ms)) {
+        Ok(state) => Done::fail(0, state_lines(&state)),
+        Err(done) => done,
+    }
+}
+
+/// The units a clean may remove; none when the flag is off or breatherd could not say.
+pub fn approved_units(sock: &Path) -> Vec<Unit> {
+    match ask_reviewed(sock, None, None) {
+        Ok(state) if state.reviewed => state.approved,
+        _ => Vec::new(),
     }
 }
 

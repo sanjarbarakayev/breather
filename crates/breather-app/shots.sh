@@ -8,7 +8,7 @@
 #   disk: the Machine overview, then Disk overview, a Decide worktree, its delete prompt
 #   disk-actions: the Disk hero with a clean running and with its result, the caches card
 #          opened, Build folders with its entries, an entry's and the bulk prompt, a run's
-#          history page; dark and light
+#          history page, the approval list and its question; dark and light
 #   themes: the Mac overview and the Disk page in every theme, dark and light
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
@@ -83,6 +83,19 @@ wait 400
 click id:disk-result-link
 wait 500
 screenshot $out/disk-log-$look.png
+EOF
+    HOME=/Users/dev drive disk-approval <<EOF
+wait 3000
+click id:folder-disk
+appearance $look
+wait 800
+screenshot $out/disk-approval-$look.png
+click id:disk-approve
+wait 300
+screenshot $out/disk-approval-confirm-$look.png
+resize 800 900
+wait 800
+screenshot $out/disk-approval-narrow-$look.png
 EOF
   done
   exit 0

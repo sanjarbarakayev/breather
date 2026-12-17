@@ -437,8 +437,7 @@ fn segmented<T: Copy + PartialEq + 'static>(
     c: &Colors,
     pick: impl Fn(T, &mut App) + Clone + 'static,
 ) -> AnyElement {
-    // The chosen option sits above the track: on dark, a card is darker than the track, so it
-    // is lifted from the track itself.
+    // The chosen option is lifted from the track: on dark, the card does not stand out on it.
     let raised = if c.card.l < 0.5 {
         Hsla {
             l: c.sel.l + 0.09,

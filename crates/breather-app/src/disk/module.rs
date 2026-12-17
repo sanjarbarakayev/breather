@@ -23,6 +23,7 @@ use crate::shell::Shell;
 use crate::strings::{self, disk_actions as t, fill};
 use crate::toast::{self, Toasts};
 
+mod approve;
 mod remove;
 
 /// While a run is on or its result shows, the page redraws this often: the elapsed time
@@ -45,6 +46,10 @@ pub struct DiskState {
     confirm: Option<String>,
     /// A real clean waits for a yes.
     confirm_clean: bool,
+    /// The dry run whose approval waits for a yes: the one listed when it was asked.
+    confirm_approve: Option<i64>,
+    /// The waiting list shows every path, not only the first rows.
+    approval_open: bool,
     toasts: Toasts,
     /// Every Decide row is listed, not only the largest.
     expanded: bool,
@@ -69,6 +74,8 @@ impl DiskState {
             log: Vec::new(),
             auto: None,
             reviewed: None,
+            approved: Vec::new(),
+            pending: None,
             space: None,
             connected: false,
             now: None,
@@ -83,6 +90,8 @@ impl DiskState {
             data,
             confirm: None,
             confirm_clean: false,
+            confirm_approve: None,
+            approval_open: false,
             toasts: Toasts::default(),
             expanded: false,
             caches_open: false,
@@ -189,6 +198,7 @@ impl DiskState {
                 {
                     self.confirm = None;
                 }
+                self.drop_stale_approval();
                 // A removal waits for a yes only while its entry is still listed.
                 if let Some(path) = &self.confirm_entry
                     && !self
@@ -204,6 +214,11 @@ impl DiskState {
             Event::Reply(verb, reply) => Some(match reply {
                 Reply::Started => started_text(&verb).to_string(),
                 Reply::Busy => inflight::busy_text(self.model.running()),
+                Reply::Refused(msg) => fill(strings::REFUSED(), "msg", msg),
+                Reply::Down => strings::BREATHERD_DOWN().to_string(),
+            }),
+            Event::Approved(reply) => Some(match reply {
+                Reply::Started | Reply::Busy => t::APPROVED().to_string(),
                 Reply::Refused(msg) => fill(strings::REFUSED(), "msg", msg),
                 Reply::Down => strings::BREATHERD_DOWN().to_string(),
             }),

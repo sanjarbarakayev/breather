@@ -33,6 +33,15 @@ follow {
     RESULT_SCAN => "Skan tugadi", "Scan finished";
     RESULT_LINK => "Tarixda körsatiş", "Show in history";
 
+    // ---- what the automatic cleanup asks to delete ----------------------------------
+    APPROVAL_TITLE => "Öçirişdan oldin tasdiq kutilyapti ({n} ta)",
+        "Waiting for your approval before deletion ({n})";
+    APPROVE => "Tasdiqlaş", "Approve";
+    APPROVE_CONFIRM => "{n} ta papkani öçirişga va haqiqiy tozalaşga ruxsat berasizmi?",
+        "Allow deleting the listed folders ({n}) and running real cleanups?";
+    APPROVE_YES => "Ha, tasdiqla", "Yes, approve";
+    APPROVED => "Tasdiqlandi", "Approved";
+
     // ---- what the last automatic cleanup did for one category ------------------------
     LAST_FREED => "{when} tozalaş: {size} böşadi", "{when} cleanup: {size} freed";
     LAST_NONE => "{when} tozalaş tegmadi", "{when} cleanup left it alone";
@@ -98,6 +107,11 @@ follow {
         "used in the last 14 days, or the time could not be read";
     S_STOPPED => "töxtatildi, bir qismi öçgan bölişi mumkin",
         "stopped, part of it may be gone";
+    S_BUILD_RUNNING => "cargo build qilyapti", "cargo is building there";
+    S_JOB_RUNNING => "bu repoda jarayon işlayapti", "a job runs in that repo";
+    S_JOBS_UNREADABLE => "işlayotgan jarayonlar nomaʼlum", "running jobs could not be listed";
+    S_RECENTLY_BUILT => "oxirgi bir soatda build qilingan", "built within the last hour";
+    S_AWAITING => "tasdiq kutilyapti", "waiting for approval";
     S_APP_WORKING => "{app} işlab turibdi", "{app} is running";
 
     // ---- what each category is and what removing it costs -----------------------------
@@ -150,6 +164,11 @@ pub fn removal_skip(s: &breather_proto::storage::Skip) -> Option<&'static str> {
         S::Unreadable => S_UNREADABLE(),
         S::Recent => S_RECENT(),
         S::Stopped => S_STOPPED(),
+        S::BuildRunning => S_BUILD_RUNNING(),
+        S::JobRunning => S_JOB_RUNNING(),
+        S::JobsUnreadable => S_JOBS_UNREADABLE(),
+        S::RecentlyBuilt => S_RECENTLY_BUILT(),
+        S::AwaitingApproval => S_AWAITING(),
         _ => return None,
     })
 }

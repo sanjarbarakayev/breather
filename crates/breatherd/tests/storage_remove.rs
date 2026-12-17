@@ -3,7 +3,6 @@
 
 mod common;
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
@@ -21,15 +20,19 @@ use breatherd::storage::Storage;
 use breatherd::store::Store;
 use common::ask;
 
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../testing/fake_script.rs"
+));
+
 /// A daemon whose storage runs spawn a fake `breather` that records its arguments.
 fn daemon(dir: &Path) -> (PathBuf, PathBuf) {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let calls = dir.join("calls");
     let breather = bin.join("breather");
-    let body = format!("#!/bin/sh\necho \"$@\" >> '{}'\nsleep 1\n", calls.display());
-    std::fs::write(&breather, body).unwrap();
-    std::fs::set_permissions(&breather, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let body = format!("echo \"$@\" >> '{}'\nsleep 1", calls.display());
+    fake_script(&breather, &body);
     let sock = dir.join("breatherd.sock");
     let listener = bind(&sock).unwrap();
     let store = Store::open(&dir.join("breatherd.db")).unwrap();
@@ -140,6 +143,7 @@ fn remove_runs_through_the_queue_and_updates_the_report() {
         skipped: None,
         paths: vec![],
         entry: Some(entry("/c/app one", 69)),
+        units: Vec::new(),
     }];
     assert!(matches!(
         ask(&sock, &Request::StorageWrite(done)),
@@ -168,7 +172,7 @@ fn remove_requests_out_of_shape_are_refused() {
         verb: StorageVerb::Remove {
             kind,
             paths,
-            bulk: false,
+            bulk: true,
         },
     };
     for bad in [

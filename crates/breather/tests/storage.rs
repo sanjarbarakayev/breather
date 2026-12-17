@@ -1,16 +1,21 @@
 mod common;
 
-use std::os::unix::fs::PermissionsExt;
+use breather_storage::spawn::SpawnLocked;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use breather::storage::{Cmd, execute};
+use breather::storage::{Cmd, approve, approved_units, execute};
 use breather_proto::storage::{Action, RunKind};
 use breather_proto::{Request, Response};
 use breather_storage::clean::Env;
 use breather_storage::tools::{Tool, Tools};
 
 use common::{Daemon, GREEN};
+
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../testing/fake_script.rs"
+));
 
 const GB: u64 = 1 << 30;
 
@@ -24,7 +29,7 @@ fn git(dir: &Path, args: &[&str]) {
         .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
         .env("GIT_COMMITTER_NAME", "Test")
         .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-        .output()
+        .locked_output()
         .unwrap();
     assert!(out.status.success(), "git {args:?}: {out:?}");
 }
@@ -82,8 +87,7 @@ fn lab() -> Lab {
         std::os::unix::fs::symlink(real.path(tool).unwrap(), bin.join(tool.name())).unwrap();
     }
     let lsof = bin.join("lsof");
-    std::fs::write(&lsof, "#!/bin/sh\nprintf 'p1\\nn/nonexistent-cwd\\n'\n").unwrap();
-    std::fs::set_permissions(&lsof, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fake_script(&lsof, "printf 'p1\\nn/nonexistent-cwd\\n'");
     Lab {
         _tmp: tmp,
         home,
@@ -264,7 +268,7 @@ fn binary_wires_storage_subcommands() {
             .args(args)
             .env("HOME", dir.path())
             .env("BREATHER_HOME", dir.path())
-            .output()
+            .locked_output()
             .unwrap()
     };
     let shown = breather(&["storage"]);
@@ -280,19 +284,114 @@ fn binary_wires_storage_subcommands() {
     assert_eq!(reviewed.status.code(), Some(2), "{reviewed:?}");
 }
 
+/// Stores a dry run that listed `path`.
+fn store_dry_run(sock: &Path, path: &str) {
+    use breather_proto::storage::{Report, RunKind, Skip, StepKind, StepResult, Unit};
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let report = Report {
+        kind: RunKind::DryRun,
+        started_ms: at - 1,
+        finished_ms: at,
+        free_before: None,
+        free_after: None,
+        steps: vec![StepResult {
+            kind: StepKind::RustTrim,
+            freed_measured: None,
+            detail: String::new(),
+            skipped: Some(Skip::DryRun),
+            paths: vec![path.into()],
+            entry: None,
+            units: vec![Unit {
+                path: path.into(),
+                dev: 1,
+                ino: 2,
+            }],
+        }],
+        worktrees: vec![],
+        categories: vec![],
+        log: vec![],
+    };
+    breather::client::request(sock, &Request::StorageWrite(report)).unwrap();
+}
+
+/// What `reviewed on` answers to `typed`, and what it printed before asking.
+fn confirm(sock: &Path, at_terminal: bool, typed: &str) -> (u8, String) {
+    let mut shown = Vec::new();
+    let done = approve(sock, at_terminal, &mut typed.as_bytes(), &mut shown);
+    (done.code, String::from_utf8(shown).unwrap() + &done.out)
+}
+
+fn approved(sock: &Path) -> Vec<String> {
+    approved_units(sock).into_iter().map(|u| u.path).collect()
+}
+
 #[test]
-fn reviewed_marks_the_dry_run_as_read() {
+fn approving_needs_a_terminal_and_a_typed_yes() {
+    let d = Daemon::start(GREEN);
+    let sock = d.sock();
+    store_dry_run(&sock, "/r/target/debug/incremental/a");
+
+    let (code, out) = confirm(&sock, false, "yes\n");
+    assert_eq!(code, 1);
+    assert!(out.contains("terminal"), "{out}");
+    for typed in ["no\n", "y\n", "", "YES please\n"] {
+        assert_eq!(confirm(&sock, true, typed).0, 1, "{typed:?}");
+    }
+    assert!(approved(&sock).is_empty());
+
+    let (code, out) = confirm(&sock, true, "yes\n");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("/r/target/debug/incremental/a"), "{out}");
+    assert!(out.contains("automatic cleans"), "{out}");
+    assert_eq!(approved(&sock), ["/r/target/debug/incremental/a"]);
+}
+
+#[test]
+fn a_bare_reviewed_only_shows_the_state() {
     let lab = lab();
     let d = Daemon::start(GREEN);
-    let yes = execute(Cmd::Reviewed { reviewed: true }, &lab.env(), &d.sock());
-    assert_eq!(yes.code, 0, "{}", yes.out);
-    assert!(yes.out.contains("dry run reviewed: yes"), "{}", yes.out);
-    assert_eq!(
-        breather::client::request(&d.sock(), &Request::StorageReviewed { reviewed: None }).ok(),
-        Some(Response::StorageReviewed { reviewed: true })
+    let sock = d.sock();
+    store_dry_run(&sock, "/r/a");
+    let shown = execute(Cmd::Reviewed { reviewed: None }, &lab.env(), &sock);
+    assert_eq!(shown.code, 0, "{}", shown.out);
+    assert!(shown.out.contains("dry run reviewed: no"), "{}", shown.out);
+    assert!(
+        shown.out.contains("waiting for approval: 1"),
+        "{}",
+        shown.out
     );
-    let no = execute(Cmd::Reviewed { reviewed: false }, &lab.env(), &d.sock());
-    assert!(no.out.contains("dry run reviewed: no"), "{}", no.out);
+    assert!(approved(&sock).is_empty());
+
+    confirm(&sock, true, "yes\n");
+    let off = execute(
+        Cmd::Reviewed {
+            reviewed: Some(false),
+        },
+        &lab.env(),
+        &sock,
+    );
+    assert!(off.out.contains("dry run reviewed: no"), "{}", off.out);
+    assert!(approved(&sock).is_empty());
+}
+
+#[test]
+fn reviewed_on_from_a_pipe_is_refused_by_the_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_breather"))
+        .args(["storage", "reviewed", "on"])
+        .env("HOME", dir.path())
+        .env("BREATHER_HOME", dir.path())
+        .stdin(std::process::Stdio::piped())
+        .locked_output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("terminal"),
+        "{out:?}"
+    );
 }
 
 /// Holds `<breatherd home>/storage/run.lock` the way a running `breather storage` does.
@@ -334,7 +433,7 @@ fn second_process_exits_3_while_the_lock_is_held() {
         .args(["storage", "clean", "--dry-run"])
         .env("HOME", dir.path())
         .env("BREATHER_HOME", dir.path())
-        .output()
+        .locked_output()
         .unwrap();
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stderr).contains("another storage run"));
@@ -403,4 +502,37 @@ fn cli_remove_reports_each_path() {
     let done = execute(many, &env, &sock);
     assert_eq!(done.code, 1);
     assert!(done.out.starts_with("nothing was removed"), "{}", done.out);
+}
+
+#[test]
+fn several_paths_on_the_command_line_are_a_bulk_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    let caches: Vec<PathBuf> = ["a", "b", "c"]
+        .iter()
+        .map(|name| {
+            let cache = home.join("Library/Caches").join(name);
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::write(cache.join("blob"), "x").unwrap();
+            cache
+        })
+        .collect();
+    let remove = |extra: &[&str], paths: &[PathBuf]| {
+        Command::new(env!("CARGO_BIN_EXE_breather"))
+            .args(["storage", "remove", "--kind", "library-caches"])
+            .args(extra)
+            .args(paths)
+            .env("HOME", &home)
+            .env("BREATHER_HOME", &home)
+            .locked_output()
+            .unwrap()
+    };
+
+    // All three were written just now: a bulk removal leaves them.
+    assert_eq!(remove(&[], &caches[..2]).status.code(), Some(1));
+    assert_eq!(remove(&["--bulk"], &caches[2..]).status.code(), Some(1));
+    assert!(caches.iter().all(|c| c.exists()));
+    // One path picked by hand goes whatever its age.
+    remove(&[], &caches[..1]);
+    assert!(!caches[0].exists() && caches[1].exists());
 }

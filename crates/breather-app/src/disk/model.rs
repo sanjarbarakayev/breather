@@ -2,7 +2,7 @@
 
 use breather_proto::storage::{
     Category, CategoryEntry, CategoryKind, Outcome, Reason, Report, ReportSummary, RunKind,
-    RunOrigin, Skip, StepKind, Verdict, WorktreeRow,
+    RunOrigin, Skip, StepKind, StepResult, Verdict, WorktreeRow,
 };
 use breather_proto::{StorageNow, StorageVerb};
 
@@ -110,7 +110,9 @@ fn step_cache(kind: StepKind) -> Option<CategoryKind> {
     match kind {
         StepKind::PnpmStorePrune => Some(CategoryKind::PnpmStore),
         StepKind::NpmCacheClean => Some(CategoryKind::NpmCache),
-        StepKind::BuildCaches => Some(CategoryKind::BuildOutput),
+        StepKind::BuildCaches | StepKind::RustTrim | StepKind::RustCap => {
+            Some(CategoryKind::BuildOutput)
+        }
         StepKind::Docker => Some(CategoryKind::Docker),
         StepKind::DerivedData => Some(CategoryKind::DerivedData),
         StepKind::UvCachePrune => Some(CategoryKind::UvCache),
@@ -124,6 +126,8 @@ fn step_name(kind: StepKind) -> &'static str {
     match kind {
         StepKind::PnpmStorePrune => strings::STEP_PNPM(),
         StepKind::BuildCaches => strings::STEP_BUILD(),
+        StepKind::RustTrim => strings::STEP_RUST(),
+        StepKind::RustCap => strings::STEP_RUST_CAP(),
         other => step_cache(other).map_or("", cache_name),
     }
 }
@@ -243,14 +247,24 @@ fn caches(base: Option<&Report>, log: &[ReportSummary]) -> Vec<Cache> {
             .iter()
             .filter(|r| r.kind == RunKind::Clean)
             .find_map(|r| {
-                let step = r
+                // A category can have several steps: what ran counts, else why none did.
+                let of_cache = |s: &&StepResult| step_cache(s.kind) == Some(cache.kind);
+                let first = r.steps.iter().find(of_cache)?;
+                let ran: Vec<&StepResult> = r
                     .steps
                     .iter()
-                    .find(|s| step_cache(s.kind) == Some(cache.kind))?;
+                    .filter(of_cache)
+                    .filter(|s| s.skipped.is_none())
+                    .collect();
+                let (freed, skipped) = if ran.is_empty() {
+                    (first.freed_measured, first.skipped.clone())
+                } else {
+                    (sum_freed(&ran), None)
+                };
                 Some(LastClean {
                     at_ms: r.finished_ms,
-                    freed: step.freed_measured,
-                    skipped: step.skipped.clone(),
+                    freed,
+                    skipped,
                 })
             });
     }

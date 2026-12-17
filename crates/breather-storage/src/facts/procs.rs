@@ -55,6 +55,18 @@ impl ProcessCwds {
             .collect()
     }
 
+    /// Working folders of `pids`.
+    pub(crate) fn of_pids(tools: &Tools, pids: &str) -> ProcessCwds {
+        Self::listed(tools, &["-w", "-a", "-p", pids, "-d", "cwd", "-Fn"])
+    }
+
+    /// Whether a listed path is `dir`, is inside it or holds it. `None` when unknown.
+    pub(crate) fn overlaps(&self, dir: &Path) -> Option<bool> {
+        let names = self.0.as_ref()?;
+        let dir = escape(dir);
+        Some(names.iter().any(|n| under(n, &dir) || under(&dir, n)))
+    }
+
     /// `None` when unknown.
     pub(crate) fn any_inside(&self, dirs: &[&Path]) -> Option<bool> {
         let names = self.0.as_ref()?;

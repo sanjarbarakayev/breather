@@ -172,8 +172,15 @@ only ever removes a merged, clean worktree, so its archive is a short summary. H
 an automatic delete, and a squash-merged worktree gets a bundle of its commits first. If the archive cannot
 be written, nothing is deleted. Breather never runs `git worktree prune`.
 
-A real clean, by hand or automatic, is refused until you have read a dry run and confirmed it with
-`breather storage reviewed`. Automatic cleanup is also off until you turn it on. When on, it runs daily at 13:00 and whenever free disk
+A real clean, by hand or automatic, is refused until you have read a dry run and approved it, either on
+the Disk page or with `breather storage reviewed on` at a terminal. Only you can approve: the Claude Code
+hook refuses an agent's attempt.
+
+A cargo `target/` folder over 10 GB can also be trimmed: old incremental data and superseded builds. This
+removes only what the dry run you approved listed, never the `target/` folder or your binaries, and an approval lasts 7 days from that dry run.
+Until then they are only listed.
+
+Automatic cleanup is also off until you turn it on. When on, it runs daily at 13:00 and whenever free disk
 drops below 30 GB. Merged worktrees go on every run. Caches (`pnpm store prune`, the npm and uv caches, Docker
 build cache and dangling images, Xcode DerivedData, Playwright browser versions no project uses, Next.js and
 Vite caches, the Stremio cache) are cleared only while free disk is under 40 GB.
@@ -181,7 +188,7 @@ Vite caches, the Stremio cache) are cleared only while free disk is under 40 GB.
 ```sh
 breather storage                  # the last report
 breather storage clean --dry-run  # what would go; changes nothing
-breather storage reviewed         # confirm you read the dry run (off takes it back)
+breather storage reviewed         # what is approved and what waits (on approves, off takes it back)
 breather storage clean            # clean now
 breather storage auto on          # turn automatic cleanup on (off turns it back off)
 breather storage remove --kind build-output <paths>  # or library-caches, derived-data

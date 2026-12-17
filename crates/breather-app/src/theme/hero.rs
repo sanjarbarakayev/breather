@@ -38,6 +38,8 @@ impl Band {
 
 pub struct Hero {
     pub tone: Tone,
+    /// The tone dot beside the kick of a quiet field; off where the tone means nothing.
+    pub dot: bool,
     /// Fill the field with the tone's colour. Off, the field is a quiet card and the tone
     /// shows only in a dot and the band, so a page that changes state often does not flash;
     /// set it where the state asks for action.
@@ -60,6 +62,7 @@ impl Hero {
     pub fn new(tone: Tone, kick: impl Into<SharedString>, title: impl Into<SharedString>) -> Self {
         Self {
             tone,
+            dot: true,
             loud: false,
             kick: kick.into(),
             title: title.into(),
@@ -201,7 +204,7 @@ pub fn render(h: Hero, cx: &App) -> AnyElement {
         (c.text, c.text_muted, c.text_muted)
     };
     let fill: Background = if !h.loud {
-        c.card.into()
+        c.hero_card.into()
     } else if field.from == field.to {
         field.from.into()
     } else {
@@ -218,13 +221,18 @@ pub fn render(h: Hero, cx: &App) -> AnyElement {
     let lift = h.title_size * 0.12;
     let figure = div()
         .flex()
+        // A long unit drops under the figure in a narrow window, and wraps there.
+        .flex_wrap()
         .items_end()
         .gap(px(10.0))
         .child(numeral(h.title, h.title_size, ink, cx))
-        .children(
-            h.unit
-                .map(|u| div().pb(lift).text_size(px(22.0)).child(text(u, soft))),
-        );
+        .children(h.unit.map(|u| {
+            div()
+                .min_w_0()
+                .pb(lift)
+                .text_size(px(22.0))
+                .child(text(u, soft))
+        }));
     let words = div()
         .relative()
         .min_w_0()
@@ -240,7 +248,7 @@ pub fn render(h: Hero, cx: &App) -> AnyElement {
                     .gap(px(8.0))
                     .text_size(px(14.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .when(!h.loud, |d| {
+                    .when(!h.loud && h.dot, |d| {
                         d.child(div().size(px(9.0)).rounded_full().bg(mark))
                     })
                     .child(text(h.kick, ink)),
@@ -276,7 +284,17 @@ pub fn render(h: Hero, cx: &App) -> AnyElement {
         .rounded(px(RADIUS))
         .overflow_hidden()
         .bg(fill)
-        .when(!loud, |d| d.border_1().border_color(c.glass_line))
+        .when(!loud, |d| {
+            d.border_1().border_color(c.glass_line).child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(RADIUS))
+                    .right(px(RADIUS))
+                    .h(px(1.0))
+                    .bg(c.highlight),
+            )
+        })
         .px(px(BAND_INSET))
         .pt(px(22.0))
         .pb(px(if has_band { 14.0 } else { 22.0 }))

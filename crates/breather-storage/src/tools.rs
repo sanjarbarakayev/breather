@@ -288,7 +288,7 @@ impl Tools {
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
-        let mut child = cmd.spawn().map_err(|e| ToolError::Spawn(tool, e))?;
+        let mut child = crate::spawn::spawn(&mut cmd).map_err(|e| ToolError::Spawn(tool, e))?;
         if let (Some(mut pipe), Some(bytes)) = (child.stdin.take(), input) {
             // A child that exits early closes the pipe; the write error is not ours to report.
             thread::spawn(move || {
@@ -550,21 +550,28 @@ mod tests {
     #[test]
     fn quick_tool_stays_quick_at_background_priority() {
         // Background QoS stretches a 5 ms sleep to ~100 ms; a run must not wait on one.
-        let took = thread::spawn(|| {
+        let fastest = thread::spawn(|| {
             // SAFETY: changes only this thread's scheduling class.
             unsafe { libc::setpriority(libc::PRIO_DARWIN_THREAD, 0, libc::PRIO_DARWIN_BG) };
             let tools = with("/usr/bin/true");
-            let start = Instant::now();
-            for _ in 0..10 {
-                tools
-                    .run(Tool::Git, [] as [&str; 0], None, Duration::from_secs(5))
-                    .unwrap();
-            }
-            start.elapsed()
+            (0..20)
+                .map(|_| {
+                    let start = Instant::now();
+                    tools
+                        .run(Tool::Git, [] as [&str; 0], None, Duration::from_secs(30))
+                        .unwrap();
+                    start.elapsed()
+                })
+                .min()
+                .unwrap()
         })
         .join()
         .unwrap();
-        assert!(took < Duration::from_millis(500), "10 runs took {took:?}");
+        // The fastest run: a polled wait slows every one, a busy machine only some.
+        assert!(
+            fastest < Duration::from_millis(60),
+            "fastest of 20 runs took {fastest:?}"
+        );
     }
 
     #[test]

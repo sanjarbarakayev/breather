@@ -48,6 +48,7 @@ fn removed(path: &str, size: u64, skipped: Option<Skip>) -> StepResult {
         skipped,
         paths: vec![],
         entry: Some(entry(path, size)),
+        units: Vec::new(),
     }
 }
 
@@ -94,6 +95,14 @@ fn remove_verb_round_trips() {
     };
     let json = serde_json::to_string(&req).unwrap();
     assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), req);
+}
+
+/// An older client sends no `bulk`: it reads as a hand-picked removal.
+#[test]
+fn a_remove_without_the_bulk_flag_is_not_bulk() {
+    let old = r#"{"remove":{"kind":"BuildOutput","paths":["/a"]}}"#;
+    let verb: StorageVerb = serde_json::from_str(old).unwrap();
+    assert!(matches!(verb, StorageVerb::Remove { bulk: false, .. }));
 }
 
 #[test]
@@ -212,4 +221,26 @@ fn an_unmeasured_entry_stays_unmeasured() {
     let after = scan.after_removal(&removal);
     assert_eq!(after.categories[0].size_estimate, Some(4));
     assert_eq!(after.categories[0].entries, vec![entry("/c/m", 4)]);
+}
+
+#[test]
+fn a_bounded_report_caps_its_units_across_steps() {
+    use breather_proto::storage::Unit;
+    let units = |n: u64| {
+        (0..n)
+            .map(|i| Unit {
+                path: format!("/r/target/{i}"),
+                dev: 1,
+                ino: i,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut full = report(RunKind::DryRun, 5, vec![]);
+    let step = StepResult {
+        units: units(1500),
+        ..removed("/r", 1, None)
+    };
+    full.steps = vec![step.clone(), step];
+    let kept: usize = full.bounded().steps.iter().map(|s| s.units.len()).sum();
+    assert_eq!(kept, 2000);
 }

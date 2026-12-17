@@ -403,7 +403,7 @@ mod tests {
     use crate::testing::manual_clock::ManualClock;
 
     const NOW: i64 = 10_000_000_000;
-    const WAIT: Duration = Duration::from_secs(2);
+    const WAIT: Duration = Duration::from_secs(30);
 
     fn sample(ts_ms: i64) -> Sample {
         Sample {

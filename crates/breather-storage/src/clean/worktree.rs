@@ -100,6 +100,7 @@ pub(super) fn each_row(
         skipped: run.dry_run.then_some(Skip::DryRun),
         paths: Vec::new(),
         entry: None,
+        units: Vec::new(),
     });
 }
 
@@ -320,6 +321,7 @@ pub fn act(env: &Env, path: &Path, action: Action) -> Report {
         skipped: None,
         paths: Vec::new(),
         entry: None,
+        units: Vec::new(),
     };
     let mut rows = Vec::new();
     let mut log = Vec::new();

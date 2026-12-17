@@ -512,6 +512,7 @@ pub fn snapshot(_now_ms: i64) -> Vec<Proc> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use breather_storage::spawn::SpawnLocked;
 
     #[test]
     fn parses_argv_and_ignores_environment() {
@@ -549,7 +550,7 @@ mod tests {
             .args(["-c", "echo hi; sleep 2"])
             .stdout(file)
             .stderr(Stdio::null())
-            .spawn()
+            .locked_spawn()
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(500));
         let pids = HashSet::from([child.id() as i32]);

@@ -6,6 +6,7 @@
 //! `BREATHER_SHOTS_DATA=stalled`: the hour, plus a running job that went quiet 12 minutes ago.
 //! `BREATHER_SHOTS_DATA=disk-run`: the hour, with a storage clean 80 s in on the Disk page.
 //! `BREATHER_SHOTS_DATA=disk-result`: the hour, with a clean that finished two minutes ago.
+//! `BREATHER_SHOTS_DATA=disk-approval`: the hour, with build folders waiting for approval.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -128,6 +129,8 @@ struct Data {
     disk_run: bool,
     /// A storage clean finished two minutes ago.
     disk_result: bool,
+    /// The automatic cleanup asks to delete Rust build folders.
+    disk_approval: bool,
 }
 
 impl Data {
@@ -276,7 +279,11 @@ fn answer(req: &Request, data: &Data) -> Option<Response> {
         // The approved Disk prototype shows the schedule line.
         Request::StorageAuto { .. } => Response::StorageAuto { enabled: true },
         // ... and the reviewed state's "Clean now" button.
-        Request::StorageReviewed { .. } => Response::StorageReviewed { reviewed: true },
+        Request::StorageReviewed { .. } => Response::StorageReviewed {
+            reviewed: true,
+            approved: vec![],
+            pending: data.disk_approval.then(|| disk_data::pending(now)),
+        },
         Request::StorageLog { .. } => Response::StorageLog(
             data.disk_result
                 .then(|| disk_data::just_cleaned(now))
@@ -300,6 +307,7 @@ fn main() {
             stalled: false,
             disk_run: false,
             disk_result: false,
+            disk_approval: false,
         },
         Ok("stalled") => Data {
             start_ms: now - 60 * MIN,
@@ -308,6 +316,7 @@ fn main() {
             stalled: true,
             disk_run: false,
             disk_result: false,
+            disk_approval: false,
         },
         mode => Data {
             start_ms: now - 60 * MIN,
@@ -316,6 +325,7 @@ fn main() {
             stalled: false,
             disk_run: mode == Ok("disk-run"),
             disk_result: mode == Ok("disk-result"),
+            disk_approval: mode == Ok("disk-approval"),
         },
     };
     let fake = FakeBreatherd::start();

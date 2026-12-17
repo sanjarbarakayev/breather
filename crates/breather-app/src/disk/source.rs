@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use breather::client::request_with_timeout;
-use breather_proto::storage::{Report, ReportSummary};
+use breather_proto::storage::{Pending, Report, ReportSummary, Unit};
 use breather_proto::{Request, Response, StorageNow, StorageVerb};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 
@@ -56,6 +56,9 @@ pub struct Data {
     pub auto: Option<bool>,
     /// The user has reviewed a dry run (`breather storage reviewed`); `None` when unknown.
     pub reviewed: Option<bool>,
+    /// What gated cleanup steps may remove, and the newest dry run still open to approval.
+    pub approved: Vec<Unit>,
+    pub pending: Option<Pending>,
     pub space: Option<Space>,
     pub connected: bool,
     /// The storage run breatherd has queued or running.
@@ -66,6 +69,10 @@ pub struct Data {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ask {
     Run(StorageVerb),
+    /// The user's yes to the dry run they read, named by its time.
+    Approve {
+        dry_run_ms: i64,
+    },
     /// breatherd's `StorageStop`: breatherd picks its own run, so no id the app saw is sent.
     Stop,
 }
@@ -85,6 +92,7 @@ pub enum Event {
     Data(Box<Data>),
     Reply(StorageVerb, Reply),
     Stopped(Reply),
+    Approved(Reply),
 }
 
 /// Free and total bytes of the volume holding `path`.
@@ -165,6 +173,7 @@ impl Worker {
                             Event::Reply(verb, reply)
                         }
                         Ask::Stop => Event::Stopped(self.stop()),
+                        Ask::Approve { dry_run_ms } => Event::Approved(self.approve(dry_run_ms)),
                     };
                     if events.unbounded_send(event).is_err() {
                         return;
@@ -213,9 +222,16 @@ impl Worker {
             Some(Response::StorageAuto { enabled }) => Some(enabled),
             _ => None,
         };
-        let reviewed = match self.ask(&Request::StorageReviewed { reviewed: None }) {
-            Some(Response::StorageReviewed { reviewed }) => Some(reviewed),
-            _ => None,
+        let (reviewed, approved, pending) = match self.ask(&Request::StorageReviewed {
+            reviewed: None,
+            dry_run_ms: None,
+        }) {
+            Some(Response::StorageReviewed {
+                reviewed,
+                approved,
+                pending,
+            }) => (Some(reviewed), approved, pending),
+            _ => (None, Vec::new(), None),
         };
         let now = match self.ask(&Request::StorageNow) {
             Some(Response::StorageNow(now)) => now,
@@ -227,6 +243,8 @@ impl Worker {
                 log,
                 auto,
                 reviewed,
+                approved,
+                pending,
                 space,
                 connected: true,
                 now,
@@ -236,6 +254,8 @@ impl Worker {
                 log: last.map(|d| d.log.clone()).unwrap_or_default(),
                 auto: last.and_then(|d| d.auto),
                 reviewed: last.and_then(|d| d.reviewed),
+                approved: last.map(|d| d.approved.clone()).unwrap_or_default(),
+                pending: last.and_then(|d| d.pending.clone()),
                 space,
                 connected: false,
                 now: None,
@@ -249,6 +269,18 @@ impl Worker {
             Some(Response::Done(_)) => Reply::Started,
             // breatherd refuses a second run with this text (breatherd/src/storage/ctl.rs); no code exists.
             Some(Response::Error(msg)) if msg.contains("already queued or running") => Reply::Busy,
+            Some(Response::Error(msg)) => Reply::Refused(msg),
+            _ => Reply::Down,
+        }
+    }
+
+    fn approve(&self, dry_run_ms: i64) -> Reply {
+        let req = Request::StorageReviewed {
+            reviewed: Some(true),
+            dry_run_ms: Some(dry_run_ms),
+        };
+        match self.ask(&req) {
+            Some(Response::StorageReviewed { .. }) => Reply::Started,
             Some(Response::Error(msg)) => Reply::Refused(msg),
             _ => Reply::Down,
         }

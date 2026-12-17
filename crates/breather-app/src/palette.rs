@@ -354,7 +354,7 @@ impl Render for Palette {
                     .w(WIDTH)
                     .flex()
                     .flex_col()
-                    .bg(c.card)
+                    .bg(c.sheet)
                     .border_1()
                     .border_color(c.glass_line)
                     .rounded(px(18.0))

@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-use super::roots::holds_home;
+use super::guard::holds_home;
 use super::{Run, UNTOUCHED_MS, delta, run_tool};
 use crate::facts::{MTIME_WALK_LIMIT, newest_mtime_ms};
 use crate::report::{Skip, StepKind, StepResult};
@@ -100,6 +100,7 @@ pub(super) fn docker(run: &mut Run) {
         skipped,
         paths: Vec::new(),
         entry: None,
+        units: Vec::new(),
     });
 }
 
@@ -117,6 +118,7 @@ pub(super) fn remove_all(run: &mut Run, kind: StepKind, found: Vec<PathBuf>) {
             skipped: Some(Skip::DryRun),
             paths: paths(&found),
             entry: None,
+            units: Vec::new(),
         });
         return;
     }
@@ -150,6 +152,7 @@ pub(super) fn remove_all(run: &mut Run, kind: StepKind, found: Vec<PathBuf>) {
         skipped: None,
         paths: paths(&removed),
         entry: None,
+        units: Vec::new(),
     });
 }
 

@@ -329,8 +329,12 @@ fn reap(inner: &mut Inner) {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
+
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../testing/fake_script.rs"
+    ));
 
     use breather_proto::storage::RunKind;
 
@@ -352,8 +356,7 @@ mod tests {
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         let breather = bin.join("breather");
-        std::fs::write(&breather, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&breather, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fake_script(&breather, body);
         let store = Store::open(&dir.path().join("breatherd.db")).unwrap();
         let storage = Storage::on(bin, dir.path().join("logs/storage.log"), &store);
         Rig {
@@ -375,34 +378,6 @@ mod tests {
             categories: vec![],
             log: vec![],
         }
-    }
-
-    fn rig_with_offered(paths: &[&str]) -> Rig {
-        use breather_proto::storage::{Category, CategoryEntry};
-        let r = rig("sleep 1");
-        let mut scan = report(RunKind::Scan, now_ms() - 10);
-        scan.categories = vec![Category {
-            kind: CategoryKind::LibraryCaches,
-            label: None,
-            size_estimate: None,
-            skipped: None,
-            entries: paths
-                .iter()
-                .map(|p| CategoryEntry {
-                    path: (*p).into(),
-                    label: (*p).into(),
-                    size: None,
-                    touched_ms: None,
-                    removable: true,
-                    blocked: None,
-                })
-                .collect(),
-            entries_more: 0,
-        }];
-        r.store
-            .insert_storage_report(&scan, RunOrigin::Auto)
-            .unwrap();
-        r
     }
 
     fn alive(pid: i32) -> bool {
@@ -446,14 +421,10 @@ mod tests {
         let r = rig("");
         let pids = r.dir.path().join("pids");
         let breather = r.dir.path().join("bin/breather");
-        std::fs::write(
+        fake_script(
             &breather,
-            format!(
-                "#!/bin/sh\nsleep 300 &\necho \"$$ $!\" > '{}'\nwait\n",
-                pids.display()
-            ),
-        )
-        .unwrap();
+            &format!("sleep 300 &\necho \"$$ $!\" > '{}'\nwait", pids.display()),
+        );
         let now = now_ms();
         r.storage
             .request(&r.store, now, &StorageVerb::Scan)
@@ -557,14 +528,47 @@ mod tests {
         assert!(eventually(|| r.storage.current(now_ms()).is_none()));
     }
 
+    /// A rig whose newest scan, finished `age_ms` ago, offers these library caches.
+    fn rig_with_offered(paths: &[&str], age_ms: i64) -> Rig {
+        use breather_proto::storage::{Category, CategoryEntry};
+        let r = rig("sleep 1");
+        let mut scan = report(RunKind::Scan, now_ms() - age_ms);
+        scan.categories = vec![Category {
+            kind: CategoryKind::LibraryCaches,
+            label: None,
+            size_estimate: None,
+            skipped: None,
+            entries: paths
+                .iter()
+                .map(|p| CategoryEntry {
+                    path: (*p).into(),
+                    label: (*p).into(),
+                    size: None,
+                    touched_ms: None,
+                    removable: true,
+                    blocked: None,
+                })
+                .collect(),
+            entries_more: 0,
+        }];
+        r.store
+            .insert_storage_report(&scan, RunOrigin::Auto)
+            .unwrap();
+        r
+    }
+
+    fn remove_caches(paths: &[&str], bulk: bool) -> StorageVerb {
+        StorageVerb::Remove {
+            kind: CategoryKind::LibraryCaches,
+            paths: paths.iter().map(|p| (*p).into()).collect(),
+            bulk,
+        }
+    }
+
     #[test]
     fn a_non_bulk_removal_of_several_paths_is_refused() {
-        let r = rig_with_offered(&["/c/a", "/c/b"]);
-        let verb = StorageVerb::Remove {
-            kind: CategoryKind::LibraryCaches,
-            paths: vec!["/c/a".into(), "/c/b".into()],
-            bulk: false,
-        };
+        let r = rig_with_offered(&["/c/a", "/c/b"], 10);
+        let verb = remove_caches(&["/c/a", "/c/b"], false);
         let err = r.storage.request(&r.store, now_ms(), &verb).unwrap_err();
         assert!(err.contains("--bulk"), "{err}");
         assert_eq!(r.storage.current(now_ms()), None);
@@ -572,49 +576,21 @@ mod tests {
 
     #[test]
     fn a_single_non_bulk_path_is_still_removed() {
-        let r = rig_with_offered(&["/c/a", "/c/b"]);
-        let verb = StorageVerb::Remove {
-            kind: CategoryKind::LibraryCaches,
-            paths: vec!["/c/a".into()],
-            bulk: false,
-        };
+        let r = rig_with_offered(&["/c/a", "/c/b"], 10);
+        let verb = remove_caches(&["/c/a"], false);
         r.storage.request(&r.store, now_ms(), &verb).unwrap();
     }
 
     #[test]
     fn a_bulk_removal_needs_a_recent_report() {
-        use breather_proto::storage::{Category, CategoryEntry};
-        let r = rig("sleep 1");
+        let r = rig_with_offered(&["/c/a"], 25 * HOUR);
         let now = now_ms();
-        let caches = CategoryKind::LibraryCaches;
-        let mut scan = report(RunKind::Scan, now - 25 * HOUR);
-        scan.categories = vec![Category {
-            kind: caches,
-            label: None,
-            size_estimate: None,
-            skipped: None,
-            entries: vec![CategoryEntry {
-                path: "/c/a".into(),
-                label: "a".into(),
-                size: None,
-                touched_ms: None,
-                removable: true,
-                blocked: None,
-            }],
-            entries_more: 0,
-        }];
-        r.store
-            .insert_storage_report(&scan, RunOrigin::Auto)
-            .unwrap();
-        let remove = |bulk| StorageVerb::Remove {
-            kind: caches,
-            paths: vec!["/c/a".into()],
-            bulk,
-        };
-        let err = r.storage.request(&r.store, now, &remove(true)).unwrap_err();
+        let bulk = remove_caches(&["/c/a"], true);
+        let err = r.storage.request(&r.store, now, &bulk).unwrap_err();
         assert!(err.contains("scan again"), "{err}");
         assert_eq!(r.storage.current(now), None);
-        r.storage.request(&r.store, now, &remove(false)).unwrap();
+        let one = remove_caches(&["/c/a"], false);
+        r.storage.request(&r.store, now, &one).unwrap();
     }
 
     fn spawned(r: &Rig) -> bool {
@@ -624,11 +600,10 @@ mod tests {
     fn spawn_marker() -> Rig {
         let r = rig("");
         let mark = r.dir.path().join("spawned");
-        std::fs::write(
-            r.dir.path().join("bin/breather"),
-            format!("#!/bin/sh\ntouch '{}'\n", mark.display()),
-        )
-        .unwrap();
+        fake_script(
+            &r.dir.path().join("bin/breather"),
+            &format!("touch '{}'", mark.display()),
+        );
         r
     }
 

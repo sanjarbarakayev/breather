@@ -491,6 +491,7 @@ pub fn resume_leftovers_once() -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use breather_storage::spawn::SpawnLocked;
 
     #[test]
     fn test_memory_lines() {
@@ -556,7 +557,7 @@ mod tests {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "daemon::tests::panic_child", "--nocapture"])
             .env(PANIC_CHILD, "1")
-            .output()
+            .locked_output()
             .unwrap();
         assert_eq!(out.status.signal(), Some(libc::SIGABRT), "{out:?}");
         assert!(String::from_utf8_lossy(&out.stderr).contains("scanner bug"));

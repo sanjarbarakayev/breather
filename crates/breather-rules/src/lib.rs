@@ -1,3 +1,4 @@
+mod approval;
 mod heavy;
 mod launch;
 mod lexer;
@@ -7,6 +8,7 @@ mod scripts;
 mod sessions;
 mod shell;
 
+pub use approval::{approves_deletion, approves_deletion_in_code};
 pub use heavy::{HeavyRules, UNKNOWN_COST};
 pub use line::{LineError, LineMatch, classify_line, is_wrapped, line_dirs, split_line};
 pub use quote::sh_quote;

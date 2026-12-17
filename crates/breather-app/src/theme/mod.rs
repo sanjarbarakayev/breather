@@ -6,6 +6,7 @@ pub mod appearance;
 pub mod def;
 pub mod hero;
 mod parts;
+mod surface;
 #[cfg(test)]
 mod tests;
 pub mod themes;
@@ -65,8 +66,14 @@ pub struct Colors {
     /// The floating sidebar panel and its hairline.
     pub glass: Hsla,
     pub glass_line: Hsla,
-    /// Grouped blocks on a page.
+    /// Grouped blocks on a page; translucent in dark.
     pub card: Hsla,
+    /// The quiet hero, one step more solid than a card.
+    pub hero_card: Hsla,
+    /// Opaque surface for what floats over the page: palette, speech bubble.
+    pub sheet: Hsla,
+    /// The 1 px top edge of the quiet hero.
+    pub highlight: Hsla,
     pub accent: Hsla,
     /// Text on an accent fill.
     pub on_accent: Hsla,
@@ -112,7 +119,7 @@ fn field(f: FieldDef) -> Field {
 /// `set` resolved for `dark` or light appearance.
 pub fn resolve(set: &Set, dark: bool) -> Colors {
     let f = &set.fields;
-    Colors {
+    let mut c = Colors {
         bg: solid(set.bg),
         pane: solid(set.pane),
         rail: solid(set.rail),
@@ -133,10 +140,17 @@ pub fn resolve(set: &Set, dark: bool) -> Colors {
         glass: alpha(set.glass),
         glass_line: alpha(set.glass_line),
         card: solid(set.card),
+        hero_card: solid(set.card),
+        sheet: solid(set.card),
+        highlight: gpui_kit::transparent_black(),
         accent: solid(set.accent),
         on_accent: solid(set.on_accent),
         fields: [f.good, f.warning, f.critical, f.accent, f.muted].map(field),
+    };
+    if dark {
+        surface::layer_dark(&mut c);
     }
+    c
 }
 
 /// Present when macOS asks for less transparency: the window opens opaque and the shell

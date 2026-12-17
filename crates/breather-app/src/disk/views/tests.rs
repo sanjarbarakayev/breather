@@ -27,6 +27,16 @@ struct Rig {
     fake: FakeBreatherd,
     clock: Arc<ManualClock>,
     run_error: Arc<Mutex<Option<String>>>,
+    /// Read at each request, so a test can change it under a running app.
+    approval: Arc<Mutex<Approval>>,
+}
+
+#[derive(Default)]
+struct Approval {
+    approved: Vec<breather_proto::storage::Unit>,
+    pending: Option<breather_proto::storage::Pending>,
+    /// breatherd's answer to an approval, when it refuses one.
+    refuse: Option<String>,
 }
 
 /// What the fake breatherd holds: the newest report (kind and rows, or none) and the review mark.
@@ -90,6 +100,8 @@ impl Rig {
         let fake = FakeBreatherd::start();
         let run_error: Arc<Mutex<Option<String>>> = Arc::default();
         let err = run_error.clone();
+        let approval: Arc<Mutex<Approval>> = Arc::default();
+        let asked = approval.clone();
         fake.answer(move |req| {
             let newest = held.rows.clone().map(|rows| {
                 let mut r = report(held.kind, NOW - 60_000, rows);
@@ -107,9 +119,23 @@ impl Rig {
                 Request::StorageReport => Response::StorageReport(newest),
                 Request::StorageLog { .. } => Response::StorageLog(log),
                 Request::StorageAuto { .. } => Response::StorageAuto { enabled: false },
-                Request::StorageReviewed { .. } => Response::StorageReviewed {
-                    reviewed: held.reviewed,
-                },
+                Request::StorageReviewed {
+                    reviewed: set,
+                    dry_run_ms: _,
+                } => {
+                    let mut a = asked.lock().ok()?;
+                    if *set == Some(true) {
+                        if let Some(why) = a.refuse.clone() {
+                            return Some(Response::Error(why));
+                        }
+                        a.approved = a.pending.as_ref().map(|p| p.units.clone())?;
+                    }
+                    Response::StorageReviewed {
+                        reviewed: held.reviewed,
+                        approved: a.approved.clone(),
+                        pending: a.pending.clone(),
+                    }
+                }
                 Request::StorageRun { .. } => match err.lock().ok()?.clone() {
                     Some(e) => Response::Error(e),
                     None => Response::Done("storage run started".into()),
@@ -123,6 +149,7 @@ impl Rig {
             fake,
             clock: Arc::new(ManualClock::new(NOW)),
             run_error,
+            approval,
         }
     }
 
@@ -147,7 +174,9 @@ impl Rig {
 
     /// Lets the worker thread answer, then the app apply its events.
     fn wait(&self, cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) {
-        for _ in 0..1000 {
+        // Returns as soon as `done`; the deadline only bounds a real hang.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
             cx.run_until_parked();
             if done(cx) {
                 return;
@@ -529,3 +558,4 @@ fn an_act_in_flight_also_shows_on_the_overview(cx: &mut TestAppContext) {
 }
 
 mod actions;
+mod approval;

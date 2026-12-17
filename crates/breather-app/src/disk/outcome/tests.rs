@@ -16,6 +16,7 @@ fn step(kind: StepKind, freed: Option<i64>, skipped: Option<Skip>) -> StepResult
         skipped,
         paths: vec![],
         entry: None,
+        units: Vec::new(),
     }
 }
 

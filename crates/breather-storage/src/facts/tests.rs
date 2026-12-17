@@ -1,4 +1,5 @@
 use super::*;
+use crate::spawn::SpawnLocked;
 use std::process::Command;
 
 const REBUILDABLE: [&str; 19] = [
@@ -48,7 +49,7 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
         .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
         .env("GIT_COMMITTER_NAME", "Test")
         .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-        .output()
+        .locked_output()
         .unwrap();
     assert!(
         out.status.success(),
@@ -392,7 +393,7 @@ fn real_lsof_names_a_non_ascii_folder() {
     let mut child = std::process::Command::new("/bin/sleep")
         .arg("30")
         .current_dir(&dir)
-        .spawn()
+        .locked_spawn()
         .unwrap();
     let tools = crate::tools::Tools::resolve();
     let seen = ProcessCwds::scan(&tools).any_inside(&[&dir]);

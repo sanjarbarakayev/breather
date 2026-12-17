@@ -353,6 +353,7 @@ mod tests {
             skipped,
             paths: vec![],
             entry: Some(entry(path, 1)),
+            units: Vec::new(),
         };
         let mut removal = report(RunKind::Remove, 10);
         removal.categories = vec![caches(vec![], 0)];

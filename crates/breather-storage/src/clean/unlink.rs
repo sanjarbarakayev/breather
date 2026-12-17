@@ -60,6 +60,24 @@ pub(super) fn remove_tree(
     Ok(Removal::Done)
 }
 
+/// Removes the single file `path`, under the same rules as `remove_tree`. A symlink at
+/// `path` is removed itself, never what it points to.
+pub(super) fn remove_file(path: &Path, checked: Identity) -> io::Result<()> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a file path",
+        ));
+    };
+    let parent = open_path(parent)?;
+    let name = c_name(name)?;
+    let st = stat_at(parent.as_raw_fd(), &name)?;
+    if (st.st_dev, st.st_ino) != checked {
+        return Err(io::Error::other("replaced since it was checked"));
+    }
+    unlink_at(parent.as_raw_fd(), &name, 0)
+}
+
 /// What every level of one delete shares.
 struct Walk<'a> {
     stop: &'a dyn Fn() -> bool,

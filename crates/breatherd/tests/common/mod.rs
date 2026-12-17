@@ -1,6 +1,7 @@
 // Shared by the freeze test files; each uses a different subset.
 #![allow(dead_code)]
 
+use breather_storage::spawn::SpawnLocked;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -21,7 +22,7 @@ pub struct Kid(pub Child);
 
 impl Kid {
     pub fn spawn(program: &str, args: &[&str]) -> Self {
-        let kid = Kid(Command::new(program).args(args).spawn().unwrap());
+        let kid = Kid(Command::new(program).args(args).locked_spawn().unwrap());
         // Wait until the exec has happened, so the start time is the final one.
         thread::sleep(Duration::from_millis(100));
         kid
@@ -38,7 +39,7 @@ impl Kid {
     pub fn stopped(&self) -> bool {
         let out = Command::new("ps")
             .args(["-o", "stat=", "-p", &self.pid().to_string()])
-            .output()
+            .locked_output()
             .unwrap();
         String::from_utf8_lossy(&out.stdout).contains('T')
     }

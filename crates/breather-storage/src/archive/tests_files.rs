@@ -1,3 +1,4 @@
+use crate::spawn::SpawnLocked;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -8,7 +9,7 @@ use crate::facts::tests::{fixture, git, write};
 fn tar_list(tar: &Path) -> Vec<String> {
     let out = Command::new("/usr/bin/tar")
         .args(["-tzf", tar.to_str().unwrap()])
-        .output()
+        .locked_output()
         .unwrap();
     assert!(out.status.success());
     String::from_utf8(out.stdout)
@@ -43,7 +44,7 @@ fn restored_index(fx: &crate::facts::tests::Fixture, dir: &Path, file: &str) -> 
         .args(["show", &format!(":{file}")])
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .current_dir(&wt)
-        .output()
+        .locked_output()
         .unwrap();
     out.status
         .success()

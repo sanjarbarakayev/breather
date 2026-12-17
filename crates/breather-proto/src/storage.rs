@@ -15,6 +15,25 @@ pub const REMOVE_MAX: usize = 100;
 /// Days without a touch before a folder counts as stale: the cleanup and the bulk removal.
 pub const STALE_DAYS: i64 = 14;
 
+/// How long a dry run can still be approved.
+pub const APPROVAL_MAX_AGE_MS: i64 = 7 * 86_400_000;
+
+/// One path a gated step would remove, as the dry run saw it: an approval covers this
+/// folder or file, not whatever later has its name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Unit {
+    pub path: String,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// The newest dry run that can still be approved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pending {
+    pub dry_run_ms: i64,
+    pub units: Vec<Unit>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Agent,
@@ -145,6 +164,10 @@ pub enum StepKind {
     NpmCacheClean,
     Worktrees,
     BuildCaches,
+    /// Superseded builds and old incremental data in a large cargo `target/`.
+    RustTrim,
+    /// A whole cargo profile removed: the trim left `target/` over the cap.
+    RustCap,
     Docker,
     DerivedData,
     /// `uv cache prune`.
@@ -211,6 +234,16 @@ pub enum Skip {
     Unreadable,
     /// A bulk removal met a folder touched within `STALE_DAYS`, or could not tell.
     Recent,
+    /// cargo holds a lock of this `target/`.
+    BuildRunning,
+    /// A job breatherd sees runs inside the checkout.
+    JobRunning,
+    /// breatherd could not say which jobs run.
+    JobsUnreadable,
+    /// Something in the `target/` was written within the last hour.
+    RecentlyBuilt,
+    /// A gated step: the user has not approved these units.
+    AwaitingApproval,
     /// The run was stopped before this path was done; part of it may be gone.
     Stopped,
 }
@@ -233,6 +266,9 @@ pub struct StepResult {
     /// The entry a `Remove` step handled; its size is `du` before removal.
     #[serde(default)]
     pub entry: Option<CategoryEntry>,
+    /// What a gated step would remove, or leaves waiting for approval.
+    #[serde(default)]
+    pub units: Vec<Unit>,
 }
 
 /// What happened to one worktree in this run.
@@ -381,6 +417,7 @@ mod tests {
                 }),
                 paths: vec![],
                 entry: None,
+                units: Vec::new(),
             }],
             worktrees: vec![WorktreeRow {
                 path: "/w".into(),

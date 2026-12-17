@@ -53,6 +53,7 @@ fn step(kind: StepKind, freed: Option<i64>) -> StepResult {
         skipped: None,
         paths: vec![],
         entry: None,
+        units: Vec::new(),
     }
 }
 

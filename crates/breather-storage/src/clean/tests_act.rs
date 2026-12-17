@@ -1,3 +1,4 @@
+use crate::spawn::SpawnLocked;
 use std::path::Path;
 
 use super::tests::{lab, row, step};
@@ -373,7 +374,7 @@ fn act_delete_saves_an_ignored_file_made_after_the_recheck() {
             assert!(tar.is_file(), "the late .env was not archived");
             let out = std::process::Command::new("/usr/bin/tar")
                 .args(["-tzf", tar.to_str().unwrap()])
-                .output()
+                .locked_output()
                 .unwrap();
             let listed = String::from_utf8(out.stdout).unwrap();
             assert!(listed.lines().any(|l| l == "./.env"), "{listed}");

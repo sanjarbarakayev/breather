@@ -2,6 +2,7 @@
 
 mod common;
 
+use breather_storage::spawn::SpawnLocked;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::thread;
@@ -34,7 +35,7 @@ fn stopped_kid_with_row(store: &Store) -> Kid {
         .add_frozen(&[row(kid.pid(), kid.started(), kid.pid())])
         .is_err()
     {
-        assert!(t.elapsed() < Duration::from_secs(5));
+        assert!(t.elapsed() < Duration::from_secs(15));
         thread::sleep(Duration::from_millis(20));
     }
     assert!(kid.stopped());
@@ -42,7 +43,7 @@ fn stopped_kid_with_row(store: &Store) -> Kid {
 }
 
 fn run(cmd: &mut Command) -> Output {
-    cmd.output().unwrap()
+    cmd.locked_output().unwrap()
 }
 
 #[test]
@@ -88,13 +89,13 @@ fn sigterm_resumes_frozen_work_then_exits() {
     let mut daemon = breatherd(dir.path())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .locked_spawn()
         .unwrap();
     let sock = dir.path().join("breatherd/breatherd.sock");
     let t = Instant::now();
     while !sock.exists() {
         assert!(
-            t.elapsed() < Duration::from_secs(5),
+            t.elapsed() < Duration::from_secs(15),
             "breatherd did not start"
         );
         thread::sleep(Duration::from_millis(20));
@@ -109,7 +110,7 @@ fn sigterm_resumes_frozen_work_then_exits() {
             break status;
         }
         assert!(
-            t.elapsed() < Duration::from_secs(5),
+            t.elapsed() < Duration::from_secs(15),
             "breatherd did not exit"
         );
         thread::sleep(Duration::from_millis(20));

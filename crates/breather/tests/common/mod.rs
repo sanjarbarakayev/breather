@@ -11,7 +11,24 @@ use breatherd::daemon::{DaemonHandle, DaemonOpts, run_with};
 use breatherd::paths::Paths;
 
 pub const GREEN: &str = "zone=green\navailable_mb=16384\n";
+/// macOS assesses a new binary on its first run, for seconds on a busy machine: pay that
+/// before a test times one.
+pub fn warm_up() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_breather"))
+            .arg("--help")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+    });
+}
+
 pub const RED: &str = "zone=red\navailable_mb=1024\n";
+
+/// How long a poll waits for something that must happen. It only bounds a real hang: every job
+/// these tests wait on outlives it, so nothing can pass by ending on its own.
+pub const PATIENCE: Duration = Duration::from_secs(15);
 
 /// An in-process breatherd in a temp home, its memory read from a file the test rewrites.
 pub struct Daemon {
@@ -29,7 +46,7 @@ impl Daemon {
     /// Own heavy rules, and serving only once the first sample is in.
     pub fn with_rules(memory_text: &str, rules: &str, attach_within: Duration) -> Self {
         let d = Self::launch(memory_text, Some(rules), attach_within);
-        assert!(eventually(Duration::from_secs(5), || matches!(
+        assert!(eventually(PATIENCE, || matches!(
             client::request(&d.sock(), &Request::Status),
             Ok(Response::Status {
                 sample: Some(_),
@@ -97,7 +114,7 @@ impl Daemon {
     /// Id of the only waiting queue entry, once there is one.
     pub fn waiting_id(&self) -> u64 {
         let mut id = None;
-        assert!(eventually(Duration::from_secs(3), || {
+        assert!(eventually(PATIENCE, || {
             id = self.queue().waiting.first().map(|e| e.id);
             id.is_some()
         }));

@@ -1,9 +1,15 @@
 //! Stop during `breather storage remove`: SIGTERM ends the run with a report, long before the
 //! SIGKILL breatherd sends 10 s later. Its own test binary: the cancel flag is process-wide.
 
-use std::os::unix::fs::PermissionsExt;
+use breather_storage::spawn::SpawnLocked;
+use std::fs::File;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../testing/fake_script.rs"
+));
 
 #[test]
 fn sigterm_ends_a_removal_with_its_report_within_the_grace() {
@@ -15,6 +21,11 @@ fn sigterm_ends_a_removal_with_its_report_within_the_grace() {
             let dir = caches.join(format!("app{n}"));
             std::fs::create_dir_all(dir.join("data")).unwrap();
             std::fs::write(dir.join("data/blob"), "x").unwrap();
+            // Several paths are a bulk removal, which leaves folders touched in the last 14 days.
+            let old = std::time::SystemTime::now() - Duration::from_secs(30 * 86_400);
+            for p in [dir.join("data/blob"), dir.join("data"), dir.clone()] {
+                File::open(p).unwrap().set_modified(old).unwrap();
+            }
             dir
         })
         .collect();
@@ -25,10 +36,15 @@ fn sigterm_ends_a_removal_with_its_report_within_the_grace() {
         .env("BREATHER_HOME", tmp.path().join("breatherd"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .locked_spawn()
         .unwrap();
-    // Every path takes two process listings and a du: 60 of them outlast this wait.
-    std::thread::sleep(Duration::from_millis(1500));
+    // Stop once the run is under way: its handler is in place and most paths are still there.
+    // Every path takes two process listings and a du, so the rest outlast the signal.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while paths.iter().all(|p| p.exists()) {
+        assert!(Instant::now() < deadline, "the run removed nothing");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let sent = Instant::now();
     // SAFETY: signals our own child.
     unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
@@ -56,8 +72,7 @@ fn a_cancelled_tool_is_killed_at_once() {
     use breather_storage::tools::{Tool, Tools};
     let tmp = tempfile::tempdir().unwrap();
     let du = tmp.path().join("du");
-    std::fs::write(&du, "#!/bin/sh\nsleep 30\n").unwrap();
-    std::fs::set_permissions(&du, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fake_script(&du, "sleep 30");
     let tools = Tools::resolve_in(&[tmp.path().to_path_buf()]);
     breather::storage::stop::install();
     let started = Instant::now();
@@ -69,8 +84,9 @@ fn a_cancelled_tool_is_killed_at_once() {
     let got = tools.run(Tool::Du, ["-sk", "/"], None, Duration::from_secs(60));
     assert!(got.is_err());
     assert!(breather::storage::stop::requested());
+    // Far short of the tool's own 30 s.
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < Duration::from_secs(10),
         "{:?}",
         started.elapsed()
     );
